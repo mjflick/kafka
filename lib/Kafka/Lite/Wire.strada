@@ -1,0 +1,377 @@
+/*
+ This file is part of kafka, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Kafka::Lite::Wire - numbers, texts and batches of records as Kafka sends them
+
+=head1 SYNOPSIS
+
+    use Kafka::Lite::Wire;
+    my $r = Kafka::Lite::Wire::reader(Kafka::Lite::Wire::text("abc") . core::pack("N", 7));
+    say($r->name() . " " . $r->i32());
+
+=head1 DESCRIPTION
+
+Used by L<Kafka::Lite>. A reader throws when something does not fit; it never reads past the end.
+
+=over 4
+
+=item text(T), blob(B), list(ITEMS), i64(N)
+
+Give bytes. undef becomes Kafka's null.
+
+=item reader(BYTES)
+
+An object with C<i8 i16 i32 u32 i64_value varint_value name text_or_undef blob_or_undef bytes_of count skip left>.
+
+=item crc32c(BYTES)
+
+=item batch(RECORDS, %o)
+
+A batch of format 2 from an array of C<[KEY, VALUE, HEADERS, MILLISECONDS]>.
+
+=item each_batch(BYTES, FUNCTION)
+
+Calls FUNCTION with a hash reference for each complete batch; its C<records()> are read when asked for.
+
+=back
+
+=head1 SEE ALSO
+
+L<Kafka::Lite>
+
+=cut
+
+package Kafka::Lite::Wire;
+
+use compress;
+
+our array @crc_table = ();
+
+func problem(str $why) void { throw "Kafka::Lite: " . $why; }
+
+func i64(int $n) str { return core::pack("q>", $n); }
+
+func text(scalar $t) str {
+    if (!defined($t)) { return core::pack("n", 65535); }
+    my str $b = core::pack("a*", "" . $t);
+    if (core::byte_length($b) > 32767) { problem("a name is too long"); }
+    return core::pack("n", core::byte_length($b)) . $b;
+}
+
+func blob(scalar $b) str { return defined($b) ? core::pack("N", core::byte_length($b)) . $b : core::pack("N", 4294967295); }
+func list(array @items) str { return core::pack("N", scalar(@items)) . join("", @items); }
+
+func varint(int $n) str {
+    my int $u = $n << 1 ^ $n >> 63;
+    if ($u >= 0 && $u < 128) { return core::byte($u); }
+    my str $r = "";
+    while ($u & -128) { $r .= core::byte($u & 127 | 128); $u = $u >> 7 & 144115188075855871; }
+    return $r . core::byte($u);
+}
+
+func crc32c(str $d) int {
+    if (!scalar(@crc_table)) {
+        my array @t = ();
+        foreach my int $i (0 .. 255) {
+            my int $c = $i;
+            foreach my int $k (1 .. 8) { $c = $c & 1 ? ($c >> 1) ^ 2197175160 : $c >> 1; }
+            push(@t, $c);
+        }
+        @crc_table = @t;
+    }
+    my array @t = @crc_table;
+    my int $c = 4294967295;
+    my int $n = core::byte_length($d);
+    for (my int $i = 0; $i < $n; $i++) { $c = $t[($c ^ core::get_byte($d, $i)) & 255] ^ $c >> 8; }
+    return $c ^ 4294967295;
+}
+
+# ---- reading ----
+
+func reader(str $b) scalar {
+    my hash %h = ("b" => $b, "p" => 0, "e" => core::byte_length($b));
+    return bless(\%h, "Kafka::Lite::Wire");
+}
+
+private func take(scalar $self, int $n) int {
+    my int $p = $self->{"p"};
+    if ($n < 0 || $n > $self->{"e"} - $p) { problem("a damaged answer"); }
+    $self->{"p"} = $p + $n;
+    return $p;
+}
+
+func left(scalar $self) int { return $self->{"e"} - $self->{"p"}; }
+func skip(scalar $self, int $n) void { take($self, $n); }
+func i8(scalar $self) int { my int $v = core::get_byte($self->{"b"}, take($self, 1)); return $v > 127 ? $v - 256 : $v; }
+func i16(scalar $self) int { my array @x = core::unpack("n", core::byte_substr($self->{"b"}, take($self, 2), 2)); return $x[0] > 32767 ? $x[0] - 65536 : $x[0]; }
+func u32(scalar $self) int { my array @x = core::unpack("N", core::byte_substr($self->{"b"}, take($self, 4), 4)); return $x[0]; }
+func i32(scalar $self) int { my int $v = $self->u32(); return $v > 2147483647 ? $v - 4294967296 : $v; }
+func i64_value(scalar $self) int { my array @x = core::unpack("q>", core::byte_substr($self->{"b"}, take($self, 8), 8)); return $x[0]; }
+
+func bytes_of(scalar $self, int $n) str { return core::byte_substr($self->{"b"}, take($self, $n), $n); }
+func text_or_undef(scalar $self) scalar {
+    my int $n = $self->i16();
+    if ($n < 0) { return undef; }
+    my str $t = $self->bytes_of($n);
+    utf8::decode($t);
+    return $t;
+}
+func name(scalar $self) str { return "" . ($self->text_or_undef() // ""); }
+func blob_or_undef(scalar $self) scalar { my int $n = $self->i32(); return $n < 0 ? undef : $self->bytes_of($n); }
+
+# the number of items of a list, each of which has at least SMALLEST bytes
+func count(scalar $self, int $smallest = 1) int {
+    my int $n = $self->i32();
+    if ($n < 0) { return 0; }
+    if ($n > int($self->left() / $smallest)) { problem("a damaged answer"); }
+    return $n;
+}
+
+func varint_value(scalar $self) int {
+    my int $v = 0;
+    my int $shift = 0;
+    while (1) {
+        my int $c = core::get_byte($self->{"b"}, take($self, 1));
+        $v = $v | ($c & 127) << $shift;
+        if ($c < 128) { last; }
+        $shift += 7;
+        if ($shift > 63) { problem("a damaged number"); }
+    }
+    return $v >> 1 & 9223372036854775807 ^ 0 - ($v & 1);
+}
+
+# ---- batches of records ----
+
+func batch(scalar $records, hash %o) str {
+    my int $n = scalar(@{$records});
+    my int $base = $records->[0]->[3];
+    my int $max = $base;
+    my str $b = "";
+    for (my int $i = 0; $i < $n; $i++) {
+        my $r = $records->[$i];
+        if ($r->[3] > $max) { $max = $r->[3]; }
+        my str $x = core::byte(0) . varint($r->[3] - $base) . varint($i);
+        foreach my int $k (0, 1) { my $v = $r->[$k]; $x .= defined($v) ? varint(core::byte_length($v)) . $v : core::byte(1); }
+        my $h = $r->[2];
+        $x .= varint(scalar(@{$h}));
+        foreach my $p (@{$h}) { $x .= varint(core::byte_length($p->[0])) . $p->[0] . (defined($p->[1]) ? varint(core::byte_length($p->[1])) . $p->[1] : core::byte(1)); }
+        $b .= varint(core::byte_length($x)) . $x;
+    }
+    my int $flags = 0;
+    if ($o{"gzip"}) { $b = compress::gzip($b); $flags = 1; }
+    my str $rest = core::pack("nN", $flags, $n - 1) . i64($base) . i64($max) . i64($o{"id"}) . core::pack("nNN", $o{"epoch"} & 65535, $o{"sequence"} & 4294967295, $n) . $b;
+    return i64(0) . core::pack("NNC", core::byte_length($rest) + 9, 4294967295, 2) . core::pack("N", crc32c($rest)) . $rest;
+}
+
+func each_batch(str $data, scalar $f) void {
+    my int $all = core::byte_length($data);
+    my int $p = 0;
+    # the last batch may be cut off
+    while ($all - $p >= 17) {
+        my $r = reader(core::byte_substr($data, $p, 17));
+        my int $base = $r->i64_value();
+        my int $size = $r->i32();
+        $r->skip(4);
+        my int $magic = $r->i8();
+        if ($size > $all - $p - 12) { return; }
+        if ($magic != 2) { problem("the records at " . $base . " have the old format " . $magic . " from before Kafka 0.11"); }
+        if ($size < 49) { problem("a damaged batch"); }
+        my str $rest = core::byte_substr($data, $p + 21, $size - 9);
+        my array @crc = core::unpack("N", core::byte_substr($data, $p + 17, 4));
+        if (crc32c($rest) != $crc[0]) { problem("the checksum of the batch at " . $base . " is wrong"); }
+        $r = reader($rest);
+        my hash %h = ("base" => $base);
+        $h{"flags"} = $r->i16();
+        $h{"last"} = $base + $r->i32();
+        $h{"time"} = $r->i64_value();
+        $h{"max_time"} = $r->i64_value();
+        $h{"producer"} = $r->i64_value();
+        $h{"epoch"} = $r->i16();
+        $h{"sequence"} = $r->i32();
+        $h{"count"} = $r->i32();
+        $h{"data"} = $r->bytes_of($r->left());
+        $f->(bless(\%h, "Kafka::Lite::Batch"));
+        $p += 12 + $size;
+    }
+}
+
+# ---- snappy and lz4, reading only ----
+
+private func grow(scalar $limit, int $have) void { if ($have > $limit) { problem("a batch becomes larger than " . $limit . " bytes"); } }
+
+# copies N bytes from OFF bytes before the end; they may overlap
+private func back(str $out, int $off, int $n) str {
+    my int $have = core::byte_length($out);
+    if ($off < 1 || $off > $have) { problem("damaged compressed data"); }
+    if ($off >= $n) { return core::byte_substr($out, $have - $off, $n); }
+    my str $s = core::byte_substr($out, $have - $off, $off);
+    return core::byte_substr($s x (int($n / $off) + 1), 0, $n);
+}
+
+private func snappy_block(str $d, int $limit) str {
+    my int $n = core::byte_length($d);
+    my int $p = 0;
+    my int $size = 0;
+    my int $shift = 0;
+    while (1) {
+        if ($p >= $n || $shift > 28) { problem("damaged compressed data"); }
+        my int $c = core::get_byte($d, $p);
+        $p++;
+        $size = $size | ($c & 127) << $shift;
+        $shift += 7;
+        if ($c < 128) { last; }
+    }
+    grow($limit, $size);
+    my str $out = "";
+    while ($p < $n) {
+        my int $c = core::get_byte($d, $p);
+        $p++;
+        my int $kind = $c & 3;
+        my int $len = $c >> 2;
+        if ($kind == 0) {
+            if ($len >= 60) {
+                my int $more = $len - 59;
+                if ($p + $more > $n) { problem("damaged compressed data"); }
+                $len = 0;
+                for (my int $i = 0; $i < $more; $i++) { $len = $len | core::get_byte($d, $p + $i) << 8 * $i; }
+                $p += $more;
+            }
+            $len++;
+            if ($len > $n - $p) { problem("damaged compressed data"); }
+            $out .= core::byte_substr($d, $p, $len);
+            $p += $len;
+        } else {
+            my int $w = $kind == 3 ? 4 : $kind;
+            if ($p + $w > $n) { problem("damaged compressed data"); }
+            my int $off = $kind == 1 ? $len >> 3 << 8 : 0;
+            for (my int $i = 0; $i < $w; $i++) { $off = $off | core::get_byte($d, $p + $i) << 8 * $i; }
+            $p += $w;
+            $out .= back($out, $off, $kind == 1 ? ($len & 7) + 4 : $len + 1);
+        }
+        if (core::byte_length($out) > $size) { problem("damaged compressed data"); }
+    }
+    if (core::byte_length($out) != $size) { problem("damaged compressed data"); }
+    return $out;
+}
+
+func unsnappy(str $d, int $limit) str {
+    # Java's library puts blocks with their lengths behind a header of 16 bytes
+    if (core::byte_substr($d, 0, 8) ne core::byte(130) . "SNAPPY" . core::byte(0)) { return snappy_block($d, $limit); }
+    my $r = reader($d);
+    $r->skip(16);
+    my str $out = "";
+    while ($r->left()) { $out .= snappy_block($r->bytes_of($r->i32()), $limit); grow($limit, core::byte_length($out)); }
+    return $out;
+}
+
+private func lz4_block(str $d, str $before, int $limit) str {
+    my int $n = core::byte_length($d);
+    my int $p = 0;
+    my str $out = $before;
+    while ($p < $n) {
+        my int $c = core::get_byte($d, $p);
+        $p++;
+        my int $len = $c >> 4;
+        if ($len == 15) { my int $x = 255; while ($x == 255) { if ($p >= $n) { problem("damaged compressed data"); } $x = core::get_byte($d, $p); $len += $x; $p++; } }
+        if ($len > $n - $p) { problem("damaged compressed data"); }
+        $out .= core::byte_substr($d, $p, $len);
+        $p += $len;
+        if ($p == $n) { last; }
+        if ($p + 2 > $n) { problem("damaged compressed data"); }
+        my int $off = core::get_byte($d, $p) | core::get_byte($d, $p + 1) << 8;
+        $p += 2;
+        $len = $c & 15;
+        if ($len == 15) { my int $x = 255; while ($x == 255) { if ($p >= $n) { problem("damaged compressed data"); } $x = core::get_byte($d, $p); $len += $x; $p++; } }
+        grow($limit, core::byte_length($out) + $len + 4);
+        $out .= back($out, $off, $len + 4);
+    }
+    return $out;
+}
+
+func unlz4(str $d, int $limit) str {
+    my $r = reader($d);
+    my str $out = "";
+    while ($r->left()) {
+        if ($r->u32() != 69356824) { problem("damaged compressed data"); }
+        my int $flags = $r->i8() & 255;
+        $r->skip(1);
+        if ($flags >> 6 != 1 || $flags & 1) { problem("lz4 data of a kind that is not supported"); }
+        if ($flags & 8) { $r->skip(8); }
+        $r->skip(1);
+        while (1) {
+            my array @s = core::unpack("V", $r->bytes_of(4));
+            if (!$s[0]) { last; }
+            my str $b = $r->bytes_of($s[0] & 2147483647);
+            if ($flags & 16) { $r->skip(4); }
+            if ($s[0] >> 31) { $out .= $b; }
+            elsif ($flags & 32) { $out .= lz4_block($b, "", $limit); }
+            else { $out = lz4_block($b, $out, $limit); }
+            grow($limit, core::byte_length($out));
+        }
+        if ($flags & 4) { $r->skip(4); }
+    }
+    return $out;
+}
+
+package Kafka::Lite::Batch;
+
+# the records from offset FROM on, for TOPIC and PARTITION
+func records(scalar $self, str $topic, int $partition, int $from, int $limit) array {
+    my str $d = $self->{"data"};
+    my int $how = $self->{"flags"} & 7;
+    if ($how == 1) {
+        my str $x = compress::gunzip($d);
+        if ($x eq "" && $self->{"count"} > 0) { Kafka::Lite::Wire::problem("damaged compressed data"); }
+        $d = $x;
+    }
+    elsif ($how == 2) { $d = Kafka::Lite::Wire::unsnappy($d, $limit); }
+    elsif ($how == 3) { $d = Kafka::Lite::Wire::unlz4($d, $limit); }
+    elsif ($how == 4) { Kafka::Lite::Wire::problem("the records at offset " . $self->{"base"} . " of " . $topic . " partition " . $partition . " are compressed with zstd, which this module cannot read"); }
+    elsif ($how) { Kafka::Lite::Wire::problem("records that are compressed in an unknown way (" . $how . ")"); }
+    my $r = Kafka::Lite::Wire::reader($d);
+    my int $n = $self->{"count"};
+    if ($n < 0 || $n > $r->left()) { Kafka::Lite::Wire::problem("a damaged batch"); }
+    my int $appended = $self->{"flags"} & 8;
+    my array @l = ();
+    for (my int $i = 0; $i < $n; $i++) {
+        my int $size = $r->varint_value();
+        my int $end = $r->{"p"} + $size;
+        if ($size < 0 || $end > $r->{"e"}) { Kafka::Lite::Wire::problem("a damaged record"); }
+        $r->skip(1);
+        my int $time = $r->varint_value();
+        my int $offset = $self->{"base"} + $r->varint_value();
+        if ($offset < $from) { $r->skip($end - $r->{"p"}); next; }
+        my int $k = $r->varint_value();
+        my $key = $k < 0 ? undef : $r->bytes_of($k);
+        $k = $r->varint_value();
+        my $value = $k < 0 ? undef : $r->bytes_of($k);
+        my int $c = $r->varint_value();
+        if ($c < 0 || $c > $r->left()) { Kafka::Lite::Wire::problem("a damaged record"); }
+        my array @h = ();
+        while ($c-- > 0) {
+            my str $name = $r->bytes_of($r->varint_value());
+            utf8::decode($name);
+            $k = $r->varint_value();
+            push(@h, [$name, $k < 0 ? undef : $r->bytes_of($k)]);
+        }
+        if ($r->{"p"} != $end) { Kafka::Lite::Wire::problem("a damaged record"); }
+        push(@l, { topic => $topic, partition => $partition, offset => $offset, timestamp => $appended ? $self->{"max_time"} : $self->{"time"} + $time, key => $key, value => $value, headers => \@h });
+    }
+    return @l;
+}

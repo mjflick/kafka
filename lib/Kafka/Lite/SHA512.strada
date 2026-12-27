@@ -1,0 +1,48 @@
+/*
+ This file is part of kafka, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Kafka::Lite::SHA512 - makes the login SCRAM-SHA-512 possible
+
+=head1 SYNOPSIS
+
+    use Kafka::Lite;
+    use Kafka::Lite::SHA512;
+
+=head1 DESCRIPTION
+
+Nothing else is needed: with it Kafka::Lite can use C<sasl =E<gt> { mechanism =E<gt> "SCRAM-SHA-512", .. }>. It stands alone because it needs OpenSSL 3 (L<Crypto>).
+
+=head1 SEE ALSO
+
+L<Kafka::Lite>
+
+=cut
+
+package Kafka::Lite::SHA512;
+
+use Crypto;
+use Kafka::Lite::Scram;
+
+func import(str $package, array @list) void {
+    Kafka::Lite::Scram::set_large({
+        "hmac" => func (str $k, str $d) { return Crypto::hmac("sha512", $k, $d); },
+        "digest" => func (str $d) { return Crypto::digest("sha512", $d); },
+        "stretch" => func (str $p, str $s, int $n) { return Crypto::pbkdf2($p, $s, $n, 64, "sha512"); },
+    });
+}

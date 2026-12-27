@@ -1,0 +1,657 @@
+/*
+ This file is part of kafka, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Kafka::Lite::Consumer - read records from Kafka, alone or in a group
+
+=head1 SYNOPSIS
+
+    use Kafka::Lite;
+    my $kafka = Kafka::Lite->new(brokers => "localhost:9092");
+    $kafka->create_topic("mails");
+    my $p = $kafka->producer();
+    $p->send("mails", "to ann");
+    $p->close();
+
+    my $c = $kafka->consumer(group => "mailers", topics => ["mails"], offset_reset => "earliest");
+    $c->run(func ($r) {
+        say($r->{"value"});
+        $c->stop();
+    });
+    $c->close();
+    $kafka->delete_topic("mails");
+
+=head1 DESCRIPTION
+
+The consumers of a group share the partitions of their topics, and Kafka remembers how far the group came. Any program with the same group name belongs to it, also one with
+another client (with the strategy "range" or "roundrobin", which most have by default).
+
+=head2 $kafka->consumer(%o)
+
+    group               name of the group
+    topics              a reference to an array of names. Without a group: all partitions of these topics
+    partitions          { TOPIC => [0, 1] } in place of topics: these, without sharing. With a group its progress is remembered
+    offset_reset        where to begin if the group has been nowhere yet: "latest" (what comes from now on), "earliest",
+                        or "none" (an error)
+    auto_commit         1: poll() and close() tell Kafka that the records of the calls before are done; 0: you call commit()
+    commit_interval     5: seconds between that
+    isolation           "read_uncommitted", or "read_committed" to leave out the records of transactions that were not completed
+    max_records         500: how many poll() gives at most
+    partition_bytes     1048576: how much is fetched of one partition at a time (more if one batch is larger)
+    session_timeout     45: seconds of silence after which the group gives the partitions to others
+    rebalance_timeout   300: how long the others wait for this one when the group is arranged anew
+    on_assign, on_revoke   functions that get a reference to an array of [TOPIC, PARTITION], when partitions come and before they go
+
+=over 4
+
+=item poll(SECONDS)
+
+A list of records, as soon as there are some; an empty list if none came in this time. Each is a hash reference with C<topic partition offset timestamp> (milliseconds) C<key value headers>. Key
+and value are bytes or undef (C<utf8::decode($r-E<gt>{"value"})> makes characters of them); headers is a reference to an array of C<[NAME, VALUE]>. While the group is arranged anew, it can take longer.
+
+=item run(FUNCTION)
+
+Calls FUNCTION with each record until stop() is called. If FUNCTION throws, run() throws the same, and this record is the next one that poll() or run() gives.
+
+=item commit(OFFSETS)
+
+Tells Kafka how far the group came: without an argument, all that poll() gave, or in run() the records up to the one of this call. OFFSETS is C<{ TOPIC =E<gt> { PARTITION =E<gt> NEXT } }>, where NEXT is the offset of the next record to read, so
+one more than that of the last one that is done. It throws if the partitions belong to somebody else by now; then the records come again there.
+
+=item committed(TOPIC, PARTITION)
+
+What Kafka has, or undef.
+
+=item seek(TOPIC, PARTITION, WHERE), position(TOPIC, PARTITION)
+
+WHERE is an offset, C<"earliest"> or C<"latest">.
+
+=item assignment()
+
+A list of [TOPIC, PARTITION].
+
+=item heartbeat()
+
+Tells the group that this consumer lives.
+
+=item close()
+
+Commits if C<auto_commit> is on, and leaves the group, so that the others need not wait.
+
+=back
+
+=head2 HOW OFTEN TO CALL POLL
+
+There is no thread in the background. Between two calls of poll() less than C<session_timeout> must pass, or the group takes the consumer for dead. If the work on the records takes
+longer, call heartbeat() in between, ask for fewer with C<max_records>, or use a larger C<session_timeout> (Kafka allows 30 minutes). run() does it between two records.
+
+=head2 Once, twice or never
+
+A record can come twice, for example when a program ends without close(): write your program so that this does no harm. With C<auto_commit> none is left out as long as you
+have finished the records of one poll() when you call the next, or close().
+
+=head1 SEE ALSO
+
+L<Kafka::Lite>
+
+=cut
+
+package Kafka::Lite::Consumer;
+
+use Kafka::Lite;
+use Kafka::Lite::Wire;
+
+func new(str $class, scalar $k, scalar $o) scalar {
+    Kafka::Lite::check_options("consumer", $o, "group", "topics", "partitions", "offset_reset", "auto_commit", "commit_interval", "isolation", "max_records", "partition_bytes", "session_timeout", "rebalance_timeout", "on_assign", "on_revoke");
+    my $group = $o->{"group"};
+    if (defined($group) && ("" . $group eq "" || length("" . $group) > 249)) { Kafka::Lite::problem("the name of the group is empty or too long"); }
+    my str $reset = "" . ($o->{"offset_reset"} // "latest");
+    if ($reset ne "latest" && $reset ne "earliest" && $reset ne "none") { Kafka::Lite::problem("offset_reset must be \"latest\", \"earliest\" or \"none\", not '" . $reset . "'"); }
+    my str $iso = "" . ($o->{"isolation"} // "read_uncommitted");
+    if ($iso ne "read_uncommitted" && $iso ne "read_committed") { Kafka::Lite::problem("isolation must be \"read_uncommitted\" or \"read_committed\", not '" . $iso . "'"); }
+    foreach my str $f ("on_assign", "on_revoke") { if (defined($o->{$f}) && ref($o->{$f}) ne "CODE") { Kafka::Lite::problem($f . " must be a function"); } }
+    my $t = $o->{"topics"};
+    my $p = $o->{"partitions"};
+    if (defined($t) + defined($p) != 1) { Kafka::Lite::problem("consumer needs either topics or partitions"); }
+    if (defined($t) && (ref($t) ne "ARRAY" || !scalar(@{$t}))) { Kafka::Lite::problem("topics must be a reference to an array of names"); }
+    if (defined($p) && (ref($p) ne "HASH" || !scalar(keys(%{$p})))) { Kafka::Lite::problem("partitions must be a reference to a hash such as { topic => [0, 1] }"); }
+    my hash %names = map { Kafka::Lite::topic_name($_) => 1; } (defined($t) ? @{$t} : keys(%{$p}));
+    my array @topics = sort(keys(%names));
+    my hash %s = ("k" => $k, "group" => $group, "topics" => \@topics, "fixed" => undef, "reset" => $reset, "auto" => $o->{"auto_commit"} // 1 ? 1 : 0, "interval" => Kafka::Lite::seconds($o->{"commit_interval"} // 5, "commit_interval"), "committed_only" => $iso eq "read_committed" ? 1 : 0,
+        "max" => Kafka::Lite::whole($o->{"max_records"} // 500, "max_records", 1, 1000000), "bytes" => Kafka::Lite::whole($o->{"partition_bytes"} // 1048576, "partition_bytes", 1, 500000000), "session" => Kafka::Lite::seconds($o->{"session_timeout"} // 45, "session_timeout", 1),
+        "wait" => Kafka::Lite::seconds($o->{"rebalance_timeout"} // 300, "rebalance_timeout", 1), "on_assign" => $o->{"on_assign"}, "on_revoke" => $o->{"on_revoke"},
+        "parts" => {}, "member" => "", "generation" => -1, "joined" => 0, "coordinator" => -1, "beat" => 0, "last_commit" => core::mono_ms(), "turn" => 0, "stop" => 0, "closed" => 0, "shape" => "", "begun" => 0);
+    if (defined($p)) {
+        my hash %f = ();
+        foreach my str $n (@topics) {
+            if (ref($p->{$n}) ne "ARRAY" || !scalar(@{$p->{$n}})) { Kafka::Lite::problem("partitions: " . $n . " needs a reference to an array of numbers"); }
+            foreach my $i (@{$p->{$n}}) { $f{$n . " " . Kafka::Lite::whole($i, "a partition", 0, 2147483647)} = 1; }
+        }
+        $s{"fixed"} = \%f;
+    }
+    if ($s{"wait"} < $s{"session"}) { $s{"wait"} = $s{"session"}; }
+    return bless(\%s, $class);
+}
+
+private func add_part(scalar $self, str $topic, int $p) void { $self->{"parts"}->{$topic . " " . $p} = { topic => $topic, partition => $p, fetch => undef, pos => undef, committed => undef, batches => [], records => [], at => 0 }; }
+
+func assignment(scalar $self) array { return map { [$_->{"topic"}, $_->{"partition"}]; } values(%{$self->{"parts"}}); }
+
+private func part(scalar $self, str $topic, int $p) scalar {
+    begin($self);
+    my $x = $self->{"parts"}->{$topic . " " . $p};
+    if (!defined($x)) { Kafka::Lite::problem("partition " . $p . " of " . $topic . " is not with this consumer"); }
+    return $x;
+}
+
+# without sharing: the partitions are clear from the start
+private func begin(scalar $self) void {
+    if ($self->{"closed"}) { Kafka::Lite::problem("the consumer is closed"); }
+    if ($self->{"begun"}) { return; }
+    my $f = $self->{"fixed"};
+    if (!defined($f) && defined($self->{"group"})) { return; }
+    foreach my str $t (@{$self->{"topics"}}) {
+        my $all = $self->{"k"}->partitions_of($t);
+        if (!defined($f)) { foreach my $p (sort { $a <=> $b } keys(%{$all})) { add_part($self, $t, int($p)); } }
+    }
+    if (defined($f)) {
+        foreach my str $x (keys(%{$f})) {
+            my array @w = split(" ", $x);
+            if (!defined($self->{"k"}->partitions_of($w[0])->{$w[1]})) { Kafka::Lite::problem("topic " . $w[0] . " has no partition " . $w[1]); }
+            add_part($self, $w[0], int($w[1]));
+        }
+    }
+    $self->{"begun"} = 1;
+}
+
+# ---- the group ----
+
+# asks the coordinator. PARSE reads the answer and gives the error in it
+private func ask(scalar $self, int $api, str $body, scalar $parse, num $more = 0) int {
+    my $k = $self->{"k"};
+    my int $end = core::mono_ms() + int($k->{"timeout"} * 1000);
+    my str $why = "";
+    while (1) {
+        if ($self->{"coordinator"} < 0) {
+            my $r = $k->call(-1, 10, Kafka::Lite::Wire::text($self->{"group"}) . core::byte(0));
+            if (!defined($r)) { $why = $k->why(); }
+            else {
+                $r->skip(4);
+                my int $e = $r->i16();
+                $r->name();
+                my int $node = $r->i32();
+                if (!$e) { my str $h = $r->name(); $k->{"nodes"}->{$node} = [$h, $r->i32()]; $self->{"coordinator"} = $node; }
+                elsif ($e != 14 && $e != 15 && !Kafka::Lite::passes($e)) { Kafka::Lite::problem("group " . $self->{"group"} . ": " . Kafka::Lite::error_name($e)); }
+                $why = "group " . $self->{"group"} . ": " . Kafka::Lite::error_name($e);
+            }
+        }
+        if ($self->{"coordinator"} >= 0) {
+            my $r = $k->call($self->{"coordinator"}, $api, $body, $more);
+            if (defined($r)) {
+                my int $e = $parse->($r);
+                if ($e != 14 && $e != 15 && $e != 16) { return $e; }
+                $why = "group " . $self->{"group"} . ": " . Kafka::Lite::error_name($e);
+                if ($e != 14) { $self->{"coordinator"} = -1; }
+            } else { $why = $k->why(); $self->{"coordinator"} = -1; }
+        }
+        if (core::mono_ms() > $end) { Kafka::Lite::problem($why); }
+        core::usleep(200000);
+    }
+    return 0;
+}
+
+private func group_error(scalar $self, int $e) void { Kafka::Lite::problem("group " . $self->{"group"} . ": " . Kafka::Lite::error_name($e)); }
+
+private func shape_of(scalar $self, scalar $topics) str {
+    my $k = $self->{"k"};
+    return join(" ", map { my $t = $k->{"topics"}->{$_}; $_ . "=" . (defined($t) ? scalar(keys(%{$t->{"partitions"}})) : 0); } @{$topics});
+}
+
+# who gets what: MEMBERS { id => [topics] }; gives { id => { topic => [partitions] } }
+func share(str $way, scalar $members, scalar $counts) scalar {
+    my hash %r = ();
+    my hash %want = ();
+    foreach my str $m (sort(keys(%{$members}))) { $r{$m} = {}; foreach my str $t (@{$members->{$m}}) { push(@{$want{$t}}, $m); } }
+    my array @all = sort(keys(%{$members}));
+    my int $turn = 0;
+    foreach my str $t (sort(keys(%want))) {
+        my int $n = $counts->{$t} // 0;
+        my array @w = @{$want{$t}};
+        my int $m = scalar(@w);
+        if ($way eq "range") {
+            my int $p = 0;
+            for (my int $i = 0; $i < $m; $i++) {
+                my int $c = int($n / $m) + ($i < $n % $m ? 1 : 0);
+                while ($c-- > 0) { push(@{$r{$w[$i]}->{$t}}, $p); $p++; }
+            }
+        } else {
+            my hash %has = map { $_ => 1; } @w;
+            for (my int $p = 0; $p < $n; $p++) {
+                while (!$has{$all[$turn % scalar(@all)]}) { $turn++; }
+                push(@{$r{$all[$turn % scalar(@all)]}->{$t}}, $p);
+                $turn++;
+            }
+        }
+    }
+    return \%r;
+}
+
+private func lead(scalar $self, str $way, scalar $members) str {
+    my hash %topics = ();
+    foreach my $l (values(%{$members})) { foreach my str $t (@{$l}) { $topics{$t} = 1; } }
+    my array @t = sort(keys(%topics));
+    my $k = $self->{"k"};
+    my $bad = $k->refresh(\@t);
+    my hash %counts = map { my $x = $k->{"topics"}->{$_}; $_ => defined($x) ? scalar(keys(%{$x->{"partitions"}})) : 0; } @t;
+    $self->{"shape"} = shape_of($self, \@t);
+    $self->{"leads"} = \@t;
+    $self->{"looked"} = core::mono_ms();
+    my $r = share($way, $members, \%counts);
+    return Kafka::Lite::Wire::list(map {
+        my $x = $r->{$_};
+        Kafka::Lite::Wire::text($_) . Kafka::Lite::Wire::blob(core::pack("n", 0) . Kafka::Lite::Wire::list(map { my str $n = $_; Kafka::Lite::Wire::text($n) . Kafka::Lite::Wire::list(map { core::pack("N", $_); } @{$x->{$n}}); } keys(%{$x})) . Kafka::Lite::Wire::blob(undef));
+    } keys(%{$r}));
+}
+
+private func join_group(scalar $self) void {
+    # an unknown topic is an error here, not a group with nothing to do
+    foreach my str $t (@{$self->{"topics"}}) { $self->{"k"}->partitions_of($t); }
+    my str $mine = Kafka::Lite::Wire::blob(core::pack("n", 0) . Kafka::Lite::Wire::list(map { Kafka::Lite::Wire::text($_); } @{$self->{"topics"}}) . Kafka::Lite::Wire::blob(undef));
+    my int $tries = 0;
+    while (1) {
+        if ($tries++ > 100) { Kafka::Lite::problem("group " . $self->{"group"} . " does not come to rest"); }
+        my hash %a = ();
+        my str $body = Kafka::Lite::Wire::text($self->{"group"}) . core::pack("NN", int($self->{"session"} * 1000), int($self->{"wait"} * 1000)) . Kafka::Lite::Wire::text($self->{"member"}) . Kafka::Lite::Wire::text("consumer")
+            . Kafka::Lite::Wire::list(Kafka::Lite::Wire::text("range") . $mine, Kafka::Lite::Wire::text("roundrobin") . $mine);
+        my int $e = ask($self, 11, $body, func ($r) {
+            $r->skip(4);
+            my int $x = $r->i16();
+            $a{"generation"} = $r->i32();
+            $a{"way"} = $r->name();
+            $a{"leader"} = $r->name();
+            $a{"member"} = $r->name();
+            my hash %m = ();
+            my int $n = $r->count(6);
+            while ($n-- > 0) {
+                my str $id = $r->name();
+                my $d = Kafka::Lite::Wire::reader($r->blob_or_undef() // "");
+                $d->skip(2);
+                my array @t = ();
+                my int $c = $d->count(2);
+                while ($c-- > 0) { push(@t, $d->name()); }
+                $m{$id} = \@t;
+            }
+            $a{"members"} = \%m;
+            return $x;
+        }, $self->{"wait"});
+        if ($e == 79) { $self->{"member"} = $a{"member"}; next; }
+        if ($e == 25) { $self->{"member"} = ""; next; }
+        if ($e == 27) { core::usleep(100000); next; }
+        if ($e) { group_error($self, $e); }
+        $self->{"member"} = $a{"member"};
+        $self->{"generation"} = $a{"generation"};
+        $self->{"leads"} = undef;
+        my str $plan = $a{"leader"} eq $a{"member"} ? lead($self, $a{"way"}, $a{"members"}) : core::pack("N", 0);
+        my str $got = "";
+        $e = ask($self, 14, Kafka::Lite::Wire::text($self->{"group"}) . core::pack("N", $self->{"generation"}) . Kafka::Lite::Wire::text($self->{"member"}) . $plan, func ($r) { $r->skip(4); my int $x = $r->i16(); $got = $r->blob_or_undef() // ""; return $x; }, $self->{"wait"});
+        if ($e == 25) { $self->{"member"} = ""; next; }
+        if ($e == 22 || $e == 27) { next; }
+        if ($e) { group_error($self, $e); }
+        $self->{"parts"} = {};
+        if ($got ne "") {
+            my $d = Kafka::Lite::Wire::reader($got);
+            $d->skip(2);
+            my int $n = $d->count(6);
+            while ($n-- > 0) { my str $t = $d->name(); my int $c = $d->count(4); while ($c-- > 0) { add_part($self, $t, $d->i32()); } }
+        }
+        last;
+    }
+    $self->{"joined"} = 1;
+    $self->{"beat"} = core::mono_ms();
+    if (defined($self->{"on_assign"})) { my array @l = $self->assignment(); $self->{"on_assign"}->(\@l); }
+}
+
+# the partitions go: say how far it came, as long as they are still ours
+private func give_up(scalar $self, int $ours) void {
+    if (!$self->{"joined"}) { return; }
+    if ($ours && $self->{"auto"}) { try { commit_now($self, undef); } catch ($e) { } }
+    if (defined($self->{"on_revoke"})) { my array @l = $self->assignment(); $self->{"on_revoke"}->(\@l); }
+    $self->{"joined"} = 0;
+    $self->{"parts"} = {};
+}
+
+private func shares(scalar $self) int { return defined($self->{"group"}) && !defined($self->{"fixed"}) ? 1 : 0; }
+
+func heartbeat(scalar $self) void {
+    if ($self->{"closed"}) { Kafka::Lite::problem("the consumer is closed"); }
+    if (!shares($self) || !$self->{"joined"}) { return; }
+    my int $e = ask($self, 12, Kafka::Lite::Wire::text($self->{"group"}) . core::pack("N", $self->{"generation"}) . Kafka::Lite::Wire::text($self->{"member"}), func ($r) { $r->skip(4); return $r->i16(); });
+    $self->{"beat"} = core::mono_ms();
+    if ($e == 27) { $self->{"again"} = 1; }
+    elsif ($e == 22 || $e == 25) { if ($e == 25) { $self->{"member"} = ""; } $self->{"again"} = 2; }
+    elsif ($e) { group_error($self, $e); }
+}
+
+private func beat_gap(scalar $self) int { my int $g = int($self->{"session"} * 1000 / 3); return $g > 3000 ? 3000 : $g; }
+
+private func keep_group(scalar $self) void {
+    if (!shares($self)) { begin($self); return; }
+    if ($self->{"joined"} && core::mono_ms() - $self->{"beat"} >= beat_gap($self)) { $self->heartbeat(); }
+    # the first member looks if a topic got more partitions
+    if ($self->{"joined"} && defined($self->{"leads"}) && core::mono_ms() - $self->{"looked"} > 300000) {
+        $self->{"looked"} = core::mono_ms();
+        if ($self->{"k"}->look_again($self->{"leads"}) && shape_of($self, $self->{"leads"}) ne $self->{"shape"}) { $self->{"again"} = 1; }
+    }
+    if ($self->{"again"}) { my int $how = $self->{"again"}; $self->{"again"} = 0; give_up($self, $how == 1); }
+    if (!$self->{"joined"}) { join_group($self); }
+}
+
+# ---- how far it came ----
+
+# WHAT: undef for all positions
+private func commit_now(scalar $self, scalar $what) void {
+    if (!defined($self->{"group"})) { Kafka::Lite::problem("commit needs a group"); }
+    my hash %t = ();
+    my hash %set = ();
+    if (defined($what)) {
+        foreach my str $n (keys(%{$what})) {
+            if (ref($what->{$n}) ne "HASH") { Kafka::Lite::problem("commit needs { TOPIC => { PARTITION => OFFSET } }"); }
+            foreach my $p (keys(%{$what->{$n}})) {
+                my str $key = Kafka::Lite::topic_name($n) . " " . Kafka::Lite::whole($p, "a partition", 0, 2147483647);
+                $set{$key} = Kafka::Lite::whole($what->{$n}->{$p}, "an offset", 0, 999999999999999999);
+                if (!defined($self->{"parts"}->{$key})) { Kafka::Lite::problem("commit: partition " . $p . " of " . $n . " is not with this consumer"); }
+            }
+        }
+    } else { foreach my str $key (keys(%{$self->{"parts"}})) { my $x = $self->{"parts"}->{$key}; if (defined($x->{"pos"}) && (!defined($x->{"committed"}) || $x->{"committed"} != $x->{"pos"})) { $set{$key} = $x->{"pos"}; } } }
+    $self->{"last_commit"} = core::mono_ms();
+    if (!scalar(keys(%set))) { return; }
+    foreach my str $key (keys(%set)) { my $x = $self->{"parts"}->{$key}; push(@{$t{$x->{"topic"}}}, core::pack("N", $x->{"partition"}) . Kafka::Lite::Wire::i64($set{$key}) . Kafka::Lite::Wire::text("")); }
+    my int $e = ask($self, 8, Kafka::Lite::Wire::text($self->{"group"}) . core::pack("N", $self->{"generation"} & 4294967295) . Kafka::Lite::Wire::text($self->{"member"}) . Kafka::Lite::Wire::list(map { Kafka::Lite::Wire::text($_) . Kafka::Lite::Wire::list(@{$t{$_}}); } keys(%t)), func ($r) {
+        $r->skip(4);
+        my int $first = 0;
+        my int $n = $r->count(6);
+        while ($n-- > 0) { $r->name(); my int $c = $r->count(6); while ($c-- > 0) { $r->skip(4); my int $x = $r->i16(); if ($x && !$first) { $first = $x; } } }
+        return $first;
+    });
+    if ($e == 22 || $e == 25 || $e == 27) {
+        if ($e == 25) { $self->{"member"} = ""; }
+        $self->{"again"} = $e == 27 ? 1 : 2;
+        Kafka::Lite::problem("commit: the group " . $self->{"group"} . " is being arranged anew; the records will come again (" . Kafka::Lite::error_name($e) . ")");
+    }
+    if ($e) { group_error($self, $e); }
+    foreach my str $key (keys(%set)) { $self->{"parts"}->{$key}->{"committed"} = $set{$key}; }
+}
+
+func commit(scalar $self, scalar $offsets = undef) void {
+    if ($self->{"closed"}) { Kafka::Lite::problem("the consumer is closed"); }
+    if (defined($offsets) && ref($offsets) ne "HASH") { Kafka::Lite::problem("commit needs { TOPIC => { PARTITION => OFFSET } }"); }
+    commit_now($self, $offsets);
+}
+
+# what Kafka has for PARTS, a list of [TOPIC, PARTITION]: { "TOPIC PARTITION" => offset }, -1 for nothing
+private func ask_committed(scalar $self, scalar $parts) scalar {
+    my hash %t = ();
+    foreach my $p (@{$parts}) { push(@{$t{$p->[0]}}, core::pack("N", $p->[1])); }
+    my hash %got = ();
+    my int $e = ask($self, 9, Kafka::Lite::Wire::text($self->{"group"}) . Kafka::Lite::Wire::list(map { Kafka::Lite::Wire::text($_) . Kafka::Lite::Wire::list(@{$t{$_}}); } keys(%t)), func ($r) {
+        $r->skip(4);
+        my int $first = 0;
+        my int $n = $r->count(6);
+        while ($n-- > 0) {
+            my str $name = $r->name();
+            my int $c = $r->count(16);
+            while ($c-- > 0) { my int $p = $r->i32(); $got{$name . " " . $p} = $r->i64_value(); $r->name(); my int $x = $r->i16(); if ($x && !$first) { $first = $x; } }
+        }
+        my int $x = $r->i16();
+        return $x ? $x : $first;
+    });
+    if ($e) { group_error($self, $e); }
+    return \%got;
+}
+
+func committed(scalar $self, scalar $topic, scalar $partition) scalar {
+    if (!defined($self->{"group"})) { Kafka::Lite::problem("committed needs a group"); }
+    my str $t = Kafka::Lite::topic_name($topic);
+    my int $p = Kafka::Lite::whole($partition, "a partition", 0, 2147483647);
+    my int $o = ask_committed($self, [[$t, $p]])->{$t . " " . $p} // -1;
+    return $o < 0 ? undef : $o;
+}
+
+# finds where to begin for partitions that have no place yet
+private func find_places(scalar $self) void {
+    my array @new = grep { !defined($_->{"fetch"}); } values(%{$self->{"parts"}});
+    if (!scalar(@new)) { return; }
+    my $have = {};
+    if (defined($self->{"group"})) { my array @l = map { [$_->{"topic"}, $_->{"partition"}]; } grep { !defined($_->{"goto"}); } @new; if (scalar(@l)) { $have = ask_committed($self, \@l); } }
+    my hash %want = ();
+    foreach my $x (@new) {
+        my int $o = defined($x->{"goto"}) ? -1 : $have->{$x->{"topic"} . " " . $x->{"partition"}} // -1;
+        if ($o >= 0) { $x->{"fetch"} = $o; $x->{"pos"} = $o; $x->{"committed"} = $o; next; }
+        my str $where = $x->{"goto"} // $self->{"reset"};
+        if ($where eq "none") { Kafka::Lite::problem("there is no place to begin in partition " . $x->{"partition"} . " of " . $x->{"topic"} . " (offset_reset is \"none\")"); }
+        $want{$x->{"topic"}}->{$x->{"partition"}} = $where eq "earliest" ? -2 : -1;
+    }
+    if (!scalar(keys(%want))) { return; }
+    my $k = $self->{"k"};
+    my $got = $k->find_offsets(\%want, $self->{"committed_only"}, core::mono_ms() + int($k->{"timeout"} * 1000));
+    foreach my $x (@new) {
+        my $o = ($got->{$x->{"topic"}} // {})->{$x->{"partition"}};
+        if (defined($x->{"fetch"}) || !defined($o)) { next; }
+        $x->{"fetch"} = $o;
+        $x->{"pos"} = $o;
+        $x->{"goto"} = undef;
+    }
+}
+
+func seek(scalar $self, scalar $topic, scalar $partition, scalar $where) void {
+    my $x = part($self, Kafka::Lite::topic_name($topic), Kafka::Lite::whole($partition, "a partition", 0, 2147483647));
+    $x->{"batches"} = [];
+    $x->{"records"} = [];
+    $x->{"at"} = 0;
+    $x->{"goto"} = undef;
+    if ("" . ($where // "") eq "earliest" || "" . ($where // "") eq "latest") { $x->{"goto"} = "" . $where; $x->{"fetch"} = undef; $x->{"pos"} = undef; return; }
+    my int $o = Kafka::Lite::whole($where, "an offset", 0, 999999999999999999);
+    $x->{"fetch"} = $o;
+    $x->{"pos"} = $o;
+}
+
+func position(scalar $self, scalar $topic, scalar $partition) int {
+    my $x = part($self, Kafka::Lite::topic_name($topic), Kafka::Lite::whole($partition, "a partition", 0, 2147483647));
+    find_places($self);
+    return $x->{"pos"};
+}
+
+# ---- reading ----
+
+private func fetch(scalar $self, int $wait) void {
+    my $k = $self->{"k"};
+    my hash %by = ();
+    my hash %look = ();
+    my array @l = grep { !scalar(@{$_->{"batches"}}) && $_->{"at"} >= scalar(@{$_->{"records"}}); } values(%{$self->{"parts"}});
+    my int $n = scalar(@l);
+    if (!$n) { if ($wait > 0) { core::usleep($wait * 1000); } return; }
+    # another one is first each time, so that a full answer does not leave out the same ones
+    $self->{"turn"} = ($self->{"turn"} + 1) % $n;
+    for (my int $i = 0; $i < $n; $i++) {
+        my $x = $l[($i + $self->{"turn"}) % $n];
+        my int $leader = $k->leader($x->{"topic"}, $x->{"partition"});
+        if ($leader < 0) { $look{$x->{"topic"}} = 1; next; }
+        push(@{$by{$leader}}, $x);
+    }
+    my array @sent = ();
+    my int $many = scalar(keys(%by));
+    foreach my $leader (keys(%by)) {
+        my hash %t = ();
+        foreach my $x (@{$by{$leader}}) { push(@{$t{$x->{"topic"}}}, core::pack("NN", $x->{"partition"}, 4294967295) . Kafka::Lite::Wire::i64($x->{"fetch"}) . Kafka::Lite::Wire::i64(-1) . core::pack("N", $self->{"bytes"})); }
+        # several brokers wait one after the other: only shortly
+        my int $w = $many > 1 && $wait > 100 ? 100 : $wait;
+        my str $b = core::pack("NNNN", 4294967295, $w, 1, 52428800) . core::byte($self->{"committed_only"}) . core::pack("NN", 0, 4294967295) . Kafka::Lite::Wire::list(map { Kafka::Lite::Wire::text($_) . Kafka::Lite::Wire::list(@{$t{$_}}); } keys(%t)) . core::pack("N", 0);
+        my $ticket = $k->post(int($leader), 1, $b);
+        if (!defined($ticket)) { foreach my str $name (keys(%t)) { $look{$name} = 1; } next; }
+        push(@sent, [$ticket, \%t]);
+    }
+    foreach my $s (@sent) {
+        my $r = $k->receive($s->[0], $wait / 1000);
+        if (!defined($r)) { foreach my str $name (keys(%{$s->[1]})) { $look{$name} = 1; } next; }
+        $r->skip(4);
+        my int $e = $r->i16();
+        if ($e) { Kafka::Lite::problem("reading: " . Kafka::Lite::error_name($e)); }
+        $r->skip(4);
+        my int $c = $r->count(6);
+        while ($c-- > 0) {
+            my str $t = $r->name();
+            my int $m = $r->count(34);
+            while ($m-- > 0) {
+                my int $p = $r->i32();
+                $e = $r->i16();
+                $r->skip(24);
+                my array @aborted = ();
+                my int $a = $r->count(16);
+                while ($a-- > 0) { my int $id = $r->i64_value(); push(@aborted, [$id, $r->i64_value()]); }
+                my $data = $r->blob_or_undef();
+                my $x = $self->{"parts"}->{$t . " " . $p};
+                if (!defined($x)) { next; }
+                if ($e == 1) {
+                    if ($self->{"reset"} eq "none") { Kafka::Lite::problem("offset " . $x->{"fetch"} . " of " . $t . " partition " . $p . " does not exist any more"); }
+                    $x->{"fetch"} = undef;
+                    $x->{"goto"} = $self->{"reset"};
+                }
+                elsif (Kafka::Lite::passes($e)) { $look{$t} = 1; }
+                elsif ($e) { Kafka::Lite::problem("reading " . $t . ": " . Kafka::Lite::error_name($e)); }
+                elsif (defined($data) && $data ne "") { take_batches($self, $x, $data, \@aborted); }
+            }
+        }
+    }
+    if (scalar(keys(%look))) { core::usleep(100000); my array @names = keys(%look); $k->look_again(\@names); }
+}
+
+private func take_batches(scalar $self, scalar $x, str $data, scalar $aborted) void {
+    my array @ab = sort { $a->[1] <=> $b->[1] } @{$aborted};
+    my int $next = 0;
+    my hash %off = ();
+    Kafka::Lite::Wire::each_batch($data, func ($b) {
+        if ($b->{"last"} < $x->{"fetch"}) { return; }
+        while ($next < scalar(@ab) && $ab[$next]->[1] <= $b->{"last"}) { $off{$ab[$next]->[0]} = 1; $next++; }
+        $x->{"fetch"} = $b->{"last"} + 1;
+        if ($b->{"flags"} & 32) {
+            # the end of a transaction: no records for the program
+            my array @l = $b->records($x->{"topic"}, $x->{"partition"}, 0, 1000000);
+            if (scalar(@l) && core::byte_length($l[0]->{"key"} // "") >= 4 && core::get_byte($l[0]->{"key"}, 3) == 0) { delete($off{$b->{"producer"}}); }
+            $b->{"skip"} = 1;
+        }
+        elsif ($self->{"committed_only"} && $b->{"flags"} & 16 && $off{$b->{"producer"}}) { $b->{"skip"} = 1; }
+        push(@{$x->{"batches"}}, $b);
+    });
+}
+
+# up to MAX records of what is here already
+private func collect(scalar $self, int $max) array {
+    my array @r = ();
+    foreach my $x (values(%{$self->{"parts"}})) {
+        while (scalar(@r) < $max) {
+            my $l = $x->{"records"};
+            my int $n = scalar(@{$l});
+            if ($x->{"at"} < $n) {
+                my int $end = $x->{"at"} + $max - scalar(@r);
+                if ($end > $n) { $end = $n; }
+                for (my int $i = $x->{"at"}; $i < $end; $i++) { push(@r, $l->[$i]); }
+                $x->{"at"} = $end;
+                $x->{"pos"} = $l->[$end - 1]->{"offset"} + 1;
+                next;
+            }
+            $x->{"records"} = [];
+            $x->{"at"} = 0;
+            if (!scalar(@{$x->{"batches"}})) { $x->{"pos"} = $x->{"fetch"}; last; }
+            my $b = $x->{"batches"}->[0];
+            if (!$b->{"skip"}) { my array @l = $b->records($x->{"topic"}, $x->{"partition"}, $x->{"pos"}, 268435456); $x->{"records"} = \@l; }
+            shift(@{$x->{"batches"}});
+        }
+    }
+    return @r;
+}
+
+func poll(scalar $self, scalar $seconds = 1) array {
+    my num $s = Kafka::Lite::seconds($seconds, "poll: the time");
+    if ($self->{"closed"}) { Kafka::Lite::problem("the consumer is closed"); }
+    my int $end = core::mono_ms() + int($s * 1000);
+    my int $asked = 0;
+    while (1) {
+        # what was given before is done by now
+        if ($self->{"auto"} && defined($self->{"group"}) && core::mono_ms() - $self->{"last_commit"} >= $self->{"interval"} * 1000) {
+            try { commit_now($self, undef); } catch ($e) { if (!$self->{"again"}) { throw $e; } }
+        }
+        keep_group($self);
+        find_places($self);
+        my array @r = collect($self, $self->{"max"});
+        if (scalar(@r)) { return @r; }
+        my int $left = $end - core::mono_ms();
+        if ($left <= 0 && $asked) { return (); }
+        my int $w = $left < 0 ? 0 : ($left > 1000 ? 1000 : $left);
+        fetch($self, $w);
+        $asked = 1;
+    }
+    return ();
+}
+
+func stop(scalar $self) void { $self->{"stop"} = 1; }
+
+func run(scalar $self, scalar $f) void {
+    if (ref($f) ne "CODE") { Kafka::Lite::problem("run needs a function"); }
+    $self->{"stop"} = 0;
+    while (!$self->{"stop"}) {
+        my array @l = $self->poll(1);
+        my int $n = scalar(@l);
+        my int $i = 0;
+        my $e = undef;
+        for (my int $k = $n - 1; $k >= 0; $k--) { $self->{"parts"}->{$l[$k]->{"topic"} . " " . $l[$k]->{"partition"}}->{"pos"} = $l[$k]->{"offset"}; }
+        while ($i < $n && !$self->{"stop"} && !defined($e)) {
+            # so that commit() in the function means the records up to this one
+            my $x = $self->{"parts"}->{$l[$i]->{"topic"} . " " . $l[$i]->{"partition"}};
+            if (defined($x)) { $x->{"pos"} = $l[$i]->{"offset"} + 1; }
+            try { $f->($l[$i]); $i++; } catch ($y) { $e = $y; }
+            if (!defined($e) && shares($self) && core::mono_ms() - $self->{"beat"} >= beat_gap($self)) { $self->heartbeat(); }
+        }
+        # what was not done comes again
+        my hash %seen = ();
+        while ($i < $n) {
+            my str $key = $l[$i]->{"topic"} . " " . $l[$i]->{"partition"};
+            if (!$seen{$key} && defined($self->{"parts"}->{$key})) { $self->seek($l[$i]->{"topic"}, $l[$i]->{"partition"}, $l[$i]->{"offset"}); }
+            $seen{$key} = 1;
+            $i++;
+        }
+        if (defined($e)) { throw $e; }
+    }
+}
+
+private func leave(scalar $self) void {
+    if (!shares($self) || $self->{"member"} eq "") { return; }
+    my $k = $self->{"k"};
+    if ($self->{"coordinator"} >= 0) { $k->call($self->{"coordinator"}, 13, Kafka::Lite::Wire::text($self->{"group"}) . Kafka::Lite::Wire::text($self->{"member"})); }
+    $self->{"member"} = "";
+}
+
+func close(scalar $self) void {
+    if ($self->{"closed"}) { return; }
+    my $e = undef;
+    if (defined($self->{"group"}) && $self->{"auto"} && !$self->{"again"}) { try { commit_now($self, undef); } catch ($x) { $e = $x; } }
+    if (shares($self)) { my int $had = $self->{"joined"}; if ($had && defined($self->{"on_revoke"})) { my array @l = $self->assignment(); $self->{"on_revoke"}->(\@l); } }
+    leave($self);
+    $self->{"closed"} = 1;
+    $self->{"parts"} = {};
+    if (defined($e)) { throw $e; }
+}

@@ -1,0 +1,107 @@
+/*
+ This file is part of mongodb, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Kafka::Lite::Scram - login with a password (SCRAM, RFC 5802 and 7677)
+
+=head1 SYNOPSIS
+
+    use Kafka::Lite::Scram;
+    my $s = Kafka::Lite::Scram->new("SCRAM-SHA-256", "user", "secret");
+    say($s->first());
+
+=head1 DESCRIPTION
+
+Used by L<Kafka::Lite>. SCRAM-SHA-256 is here; for SCRAM-SHA-512 the program says C<use Kafka::Lite::SHA512;>. first() is what the client says first. final(ANSWER) makes its second text from the server's answer. check(ANSWER) throws if the
+server's last answer shows that it does not know the password itself.
+
+=head1 SEE ALSO
+
+L<Kafka::Lite>, L<Kafka::Lite::SHA512>
+
+=cut
+
+package Kafka::Lite::Scram;
+
+use Digest::SHA;
+use MIME::Base64;
+
+private func broken(str $why) void { throw "Kafka::Lite: login: " . $why; }
+
+# the functions for SHA-512, from Kafka::Lite::SHA512
+our scalar $large = undef;
+
+func set_large(scalar $f) void { $large = $f; }
+
+func new(str $class, str $way, str $user, str $password) scalar {
+    if ($way eq "SCRAM-SHA-512" && !defined($large)) { broken("for SCRAM-SHA-512 the program must say: use Kafka::Lite::SHA512;"); }
+    my str $u = core::pack("a*", $user);
+    $u =~ s/=/=3D/g;
+    $u =~ s/,/=2C/g;
+    my hash %s = ("large" => $way eq "SCRAM-SHA-512" ? 1 : 0, "password" => core::pack("a*", $password), "bare" => "n=" . $u . ",r=" . MIME::Base64::encode_base64(core::random_bytes(24), ""), "proof" => "");
+    return bless(\%s, $class);
+}
+
+private func pad(str $key, int $with) str { return core::pack("C*", (map { $_ ^ $with; } (core::unpack("C*", $key))), (map { $with; } (1 .. 64 - core::byte_length($key)))); }
+
+private func mac(str $inner, str $outer, str $d) str { return Digest::SHA::sha256($outer . Digest::SHA::sha256($inner . $d)); }
+
+private func keyed(int $large_one, str $key, str $d) str { return $large_one ? $large->{"hmac"}->($key, $d) : Digest::SHA::hmac_sha256($key, $d); }
+
+private func xor_bytes(str $a, str $b) str {
+    my array @x = core::unpack("C*", $a);
+    my array @y = core::unpack("C*", $b);
+    return core::pack("C*", map { $x[$_] ^ $y[$_]; } (0 .. scalar(@x) - 1));
+}
+
+func stretch(int $large_one, str $password, str $salt, int $times) str {
+    if ($large_one) { return $large->{"stretch"}->($password, $salt, $times); }
+    my str $key = core::byte_length($password) > 64 ? Digest::SHA::sha256($password) : $password;
+    my str $inner = pad($key, 54);
+    my str $outer = pad($key, 92);
+    my str $u = mac($inner, $outer, $salt . core::pack("N", 1));
+    my array @r = core::unpack("N*", $u);
+    for (my int $i = 1; $i < $times; $i++) {
+        $u = mac($inner, $outer, $u);
+        my array @w = core::unpack("N*", $u);
+        for (my int $k = 0; $k < 8; $k++) { $r[$k] = $r[$k] ^ $w[$k]; }
+    }
+    return core::pack("N*", @r);
+}
+
+func first(scalar $self) str { return "n,," . $self->{"bare"}; }
+
+func final(scalar $self, str $answer) str {
+    if ($answer !~ /^r=([!-+\--~]+),s=([A-Za-z0-9+\/=]+),i=(\d{1,9})(?:,|$)/) { broken("the server's answer is damaged"); }
+    my str $nonce = "" . $1;
+    my str $salt = MIME::Base64::decode_base64("" . $2);
+    my int $times = int($3);
+    my str $mine = substr($self->{"bare"}, index($self->{"bare"}, ",r=") + 3);
+    if (substr($nonce, 0, length($mine)) ne $mine || length($nonce) == length($mine)) { broken("the server's answer is for somebody else"); }
+    if ($times < 4096 || $times > 10000000) { broken("the server wants " . $times . " rounds"); }
+    my int $big = $self->{"large"};
+    my str $salted = stretch($big, $self->{"password"}, $salt, $times);
+    my str $client = keyed($big, $salted, "Client Key");
+    my str $all = $self->{"bare"} . "," . $answer . ",c=biws,r=" . $nonce;
+    $self->{"proof"} = MIME::Base64::encode_base64(keyed($big, keyed($big, $salted, "Server Key"), $all), "");
+    return "c=biws,r=" . $nonce . ",p=" . MIME::Base64::encode_base64(xor_bytes($client, keyed($big, $big ? $large->{"digest"}->($client) : Digest::SHA::sha256($client), $all)), "");
+}
+
+func check(scalar $self, str $answer) void {
+    if ($self->{"proof"} eq "" || $answer !~ /^v=([A-Za-z0-9+\/=]+)/ || "" . $1 ne $self->{"proof"}) { broken("the server does not know the password, it may be a false one"); }
+}

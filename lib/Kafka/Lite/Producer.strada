@@ -1,0 +1,336 @@
+/*
+ This file is part of kafka, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Kafka::Lite::Producer - write records to Kafka
+
+=head1 SYNOPSIS
+
+    use Kafka::Lite;
+    my $kafka = Kafka::Lite->new(brokers => "localhost:9092");
+    $kafka->create_topic("numbers");
+    my $p = $kafka->producer(compression => "gzip");
+    foreach my int $i (1 .. 1000) { $p->send("numbers", "" . $i); }
+    $p->close();
+    $kafka->delete_topic("numbers");
+
+=head1 DESCRIPTION
+
+Every record is written to all replicas that are in sync before it counts as written (C<acks=all>), and a record that has to be sent again is not written twice (Kafka's
+"idempotent producer"). Records with the same key, and those for the same partition, keep their order.
+
+=head2 $kafka->producer(%o)
+
+    compression        "none" or "gzip"
+    batch_bytes        900000: records of one partition are sent in pieces of about this size. A larger piece than the topic's
+                       max.message.bytes (1048588) is refused by Kafka, and then sent in halves
+    buffer_bytes       4000000: send() writes by itself when so much has come together,
+    linger             1: or when the oldest record waits for so many seconds
+    delivery_timeout   120: seconds after which it gives up
+    on_delivery        a function that is called for each record, see below
+
+=over 4
+
+=item send(TOPIC, VALUE, %o)
+
+Puts a record into the buffer. VALUE and key are texts or bytes; characters are written as UTF-8. undef as VALUE means "deleted" in a compacted topic. The topic must exist: this client never lets Kafka make one by the way.
+Options: C<key>, C<headers> (a hash reference, or an array reference of C<[NAME, VALUE]> for names that come twice), C<timestamp> in milliseconds, C<partition>.
+Without C<partition> the key decides, in the same way as with Kafka's Java client; without a key they take turns.
+
+=item flush()
+
+Writes all that is in the buffer and waits for Kafka. If records could not be written, it throws, after trying the others. With C<on_delivery> it does not
+throw for them.
+
+=item close()
+
+flush(), and the producer cannot be used any more. Records that are in the buffer when the object just goes away are lost.
+
+=item waiting()
+
+How many records are in the buffer.
+
+=back
+
+C<on_delivery> gets a hash reference with C<topic partition offset key value headers timestamp> and C<error>, undef if all is well. Since send() may write what came
+before, it can throw for earlier records, and call the function.
+
+If it gives up because no answer came, nobody knows whether these records were written.
+
+=head1 SEE ALSO
+
+L<Kafka::Lite>
+
+=cut
+
+package Kafka::Lite::Producer;
+
+use Kafka::Lite;
+use Kafka::Lite::Wire;
+
+func new(str $class, scalar $k, scalar $o) scalar {
+    Kafka::Lite::check_options("producer", $o, "compression", "batch_bytes", "buffer_bytes", "linger", "delivery_timeout", "on_delivery");
+    my str $c = "" . ($o->{"compression"} // "none");
+    if ($c ne "none" && $c ne "gzip") { Kafka::Lite::problem("compression must be \"none\" or \"gzip\""); }
+    if (defined($o->{"on_delivery"}) && ref($o->{"on_delivery"}) ne "CODE") { Kafka::Lite::problem("on_delivery must be a function"); }
+    my hash %s = ("k" => $k, "gzip" => $c eq "gzip" ? 1 : 0, "batch" => Kafka::Lite::whole($o->{"batch_bytes"} // 900000, "batch_bytes", 1, 100000000), "buffer" => Kafka::Lite::whole($o->{"buffer_bytes"} // 4000000, "buffer_bytes", 1, 1000000000),
+        "linger" => Kafka::Lite::seconds($o->{"linger"} // 1, "linger"), "patience" => Kafka::Lite::seconds($o->{"delivery_timeout"} // 120, "delivery_timeout", 0.001), "report" => $o->{"on_delivery"},
+        "queue" => {}, "bytes" => 0, "count" => 0, "since" => 0, "id" => -1, "epoch" => 0, "next" => {}, "turn" => {}, "used" => 0, "closed" => 0);
+    return bless(\%s, $class);
+}
+
+func waiting(scalar $self) int { return $self->{"count"}; }
+
+# murmur2 as in Kafka's Java client
+func key_hash(str $d) int {
+    my int $n = core::byte_length($d);
+    my int $h = 2538058380 ^ $n;
+    my int $m = 1540483477;
+    my int $i = 0;
+    while ($i + 4 <= $n) {
+        my int $k = core::get_byte($d, $i) | core::get_byte($d, $i + 1) << 8 | core::get_byte($d, $i + 2) << 16 | core::get_byte($d, $i + 3) << 24;
+        $k = $k * $m & 4294967295;
+        $k = $k ^ $k >> 24;
+        $k = $k * $m & 4294967295;
+        $h = $h * $m & 4294967295 ^ $k;
+        $i += 4;
+    }
+    if ($n - $i == 3) { $h = $h ^ core::get_byte($d, $i + 2) << 16; }
+    if ($n - $i >= 2) { $h = $h ^ core::get_byte($d, $i + 1) << 8; }
+    if ($n - $i >= 1) { $h = ($h ^ core::get_byte($d, $i)) * $m & 4294967295; }
+    $h = $h ^ $h >> 13;
+    $h = $h * $m & 4294967295;
+    return ($h ^ $h >> 15) & 2147483647;
+}
+
+private func bytes_or_undef(scalar $v, str $what) scalar {
+    if (!defined($v)) { return undef; }
+    if (ref($v) && !defined(core::blessed($v))) { Kafka::Lite::problem($what . " must be a text, not a reference"); }
+    return core::pack("a*", "" . $v);
+}
+
+func send(scalar $self, scalar $topic, scalar $value, hash %o) void {
+    if ($self->{"closed"}) { Kafka::Lite::problem("the producer is closed"); }
+    my str $t = Kafka::Lite::topic_name($topic);
+    Kafka::Lite::check_options("send", \%o, "key", "headers", "timestamp", "partition");
+    my $key = bytes_or_undef($o{"key"}, "the key");
+    my $v = bytes_or_undef($value, "the value");
+    my array @h = ();
+    my $x = $o{"headers"};
+    if (ref($x) eq "HASH") { foreach my str $n (keys(%{$x})) { push(@h, [core::pack("a*", $n), bytes_or_undef($x->{$n}, "a header")]); } }
+    elsif (ref($x) eq "ARRAY") {
+        foreach my $p (@{$x}) {
+            if (ref($p) ne "ARRAY" || scalar(@{$p}) != 2 || !defined($p->[0])) { Kafka::Lite::problem("headers: an array must have [NAME, VALUE]"); }
+            push(@h, [core::pack("a*", "" . $p->[0]), bytes_or_undef($p->[1], "a header")]);
+        }
+    }
+    elsif (defined($x)) { Kafka::Lite::problem("headers must be a reference to a hash or an array"); }
+    my int $time = defined($o{"timestamp"}) ? Kafka::Lite::whole($o{"timestamp"}, "timestamp", 0, 999999999999999999) : int(core::hires_time() * 1000);
+    my $all = $self->{"k"}->partitions_of($t);
+    my int $n = scalar(keys(%{$all}));
+    my int $p = 0;
+    if (defined($o{"partition"})) {
+        $p = Kafka::Lite::whole($o{"partition"}, "the partition", 0, 2147483647);
+        if (!defined($all->{$p})) { Kafka::Lite::problem("topic " . $t . " has no partition " . $p); }
+    }
+    elsif (defined($key)) { $p = key_hash($key) % $n; }
+    else { $self->{"turn"}->{$t} = (($self->{"turn"}->{$t} // -1) + 1) % $n; $p = $self->{"turn"}->{$t}; }
+    my array @r = ($key, $v, \@h, $time);
+    my int $size = size_of(\@r);
+    my $q = $self->{"queue"}->{$t . " " . $p};
+    if (!defined($q)) { $q = { topic => $t, partition => $p, batches => [] }; $self->{"queue"}->{$t . " " . $p} = $q; }
+    my $l = $q->{"batches"};
+    my int $last = scalar(@{$l}) - 1;
+    if ($last < 0 || $l->[$last]->{"tries"} || $l->[$last]->{"bytes"} + $size > $self->{"batch"}) { push(@{$l}, { records => [], bytes => 0, tries => 0, unknown => 0, sequence => 0 }); $last++; }
+    push(@{$l->[$last]->{"records"}}, \@r);
+    $l->[$last]->{"bytes"} += $size;
+    $self->{"bytes"} += $size;
+    if (!$self->{"count"}) { $self->{"since"} = core::mono_ms(); }
+    $self->{"count"}++;
+    if ($self->{"bytes"} >= $self->{"buffer"} || core::mono_ms() - $self->{"since"} >= $self->{"linger"} * 1000) { $self->flush(); }
+}
+
+# the number under which Kafka recognizes what it has written already
+private func get_id(scalar $self, int $end) void {
+    my $k = $self->{"k"};
+    my str $why = "";
+    while (1) {
+        my $r = $k->call(-1, 22, Kafka::Lite::Wire::text(undef) . core::pack("N", 60000));
+        if (defined($r)) {
+            $r->skip(4);
+            my int $e = $r->i16();
+            if (!$e) { $self->{"id"} = $r->i64_value(); $self->{"epoch"} = $r->i16(); $self->{"next"} = {}; return; }
+            if ($e != 14 && $e != 15 && !Kafka::Lite::passes($e)) { Kafka::Lite::problem("no number for a producer: " . Kafka::Lite::error_name($e)); }
+            $why = Kafka::Lite::error_name($e);
+        } else { $why = $k->why(); }
+        if (core::mono_ms() > $end) { Kafka::Lite::problem("no number for a producer: " . $why); }
+        core::usleep(200000);
+    }
+}
+
+private func report(scalar $self, scalar $q, scalar $b, int $offset, scalar $error, scalar $bad) void {
+    my int $n = scalar(@{$b->{"records"}});
+    $self->{"count"} -= $n;
+    $self->{"bytes"} -= $b->{"bytes"};
+    if (defined($error)) {
+        if (!$bad->{"count"}) { $bad->{"first"} = "topic " . $q->{"topic"} . " partition " . $q->{"partition"} . ": " . $error; }
+        $bad->{"count"} += $n;
+    }
+    if (!defined($self->{"report"})) { return; }
+    for (my int $i = 0; $i < $n; $i++) {
+        my $r = $b->{"records"}->[$i];
+        push(@{$bad->{"calls"}}, { topic => $q->{"topic"}, partition => $q->{"partition"}, offset => $offset < 0 ? undef : $offset + $i, key => $r->[0], value => $r->[1], headers => $r->[2], timestamp => $r->[3], error => $error });
+    }
+}
+
+private func size_of(scalar $r) int {
+    my int $n = 40 + core::byte_length($r->[0] // "") + core::byte_length($r->[1] // "");
+    foreach my $h (@{$r->[2]}) { $n += 10 + core::byte_length($h->[0]) + core::byte_length($h->[1] // ""); }
+    return $n;
+}
+
+private func halves(scalar $b) array {
+    my $l = $b->{"records"};
+    my int $n = scalar(@{$l});
+    my int $m = int($n / 2);
+    my array @a = map { $l->[$_]; } (0 .. $m - 1);
+    my array @z = map { $l->[$_]; } ($m .. $n - 1);
+    my int $first = 0;
+    foreach my $r (@a) { $first += size_of($r); }
+    return ({ records => \@a, bytes => $first, tries => 0, unknown => 0, sequence => 0 }, { records => \@z, bytes => $b->{"bytes"} - $first, tries => 0, unknown => 0, sequence => 0 });
+}
+
+func flush(scalar $self) void {
+    if (!$self->{"count"}) { return; }
+    my $k = $self->{"k"};
+    my int $end = core::mono_ms() + int($self->{"patience"} * 1000);
+    my hash %bad = ("count" => 0, "first" => "", "calls" => []);
+    my str $why = "";
+    # Kafka forgets the number of a producer that is silent for a day
+    if ($self->{"id"} < 0 || core::mono_ms() - $self->{"used"} > 36000000) { get_id($self, $end); }
+    my int $pause = 50000;
+    while (1) {
+        my hash %by = ();
+        my hash %look = ();
+        my int $retry = 0;
+        my array @todo = grep { scalar(@{$_->{"batches"}}); } values(%{$self->{"queue"}});
+        if (!scalar(@todo)) { last; }
+        foreach my $q (@todo) {
+            my int $l = -1;
+            my $t = $k->{"topics"}->{$q->{"topic"}};
+            if (defined($t) && defined($t->{"partitions"}->{$q->{"partition"}})) { $l = $t->{"partitions"}->{$q->{"partition"}}->{"leader"}; }
+            if ($l < 0) { $why = "no leader"; $retry = 1; $look{$q->{"topic"}} = 1; next; }
+            push(@{$by{$l}}, $q);
+        }
+        # to all leaders first, then the answers. One batch of each partition at a time keeps the order
+        my array @sent = ();
+        foreach my $l (keys(%by)) {
+            my hash %topics = ();
+            my hash %in = ();
+            my int $size = 0;
+            foreach my $q (@{$by{$l}}) {
+                my $b = $q->{"batches"}->[0];
+                if ($size && $size + $b->{"bytes"} > 30000000) { next; }
+                my str $name = $q->{"topic"} . " " . $q->{"partition"};
+                if (!$b->{"tries"}) {
+                    $b->{"sequence"} = $self->{"next"}->{$name} // 0;
+                    $b->{"data"} = Kafka::Lite::Wire::batch($b->{"records"}, gzip => $self->{"gzip"}, id => $self->{"id"}, epoch => $self->{"epoch"}, sequence => $b->{"sequence"});
+                }
+                $b->{"tries"}++;
+                $size += $b->{"bytes"};
+                push(@{$topics{$q->{"topic"}}}, core::pack("N", $q->{"partition"}) . Kafka::Lite::Wire::blob($b->{"data"}));
+                $in{$name} = $q;
+            }
+            my str $body = Kafka::Lite::Wire::text(undef) . core::pack("nN", 65535, 30000) . Kafka::Lite::Wire::list(map { Kafka::Lite::Wire::text($_) . Kafka::Lite::Wire::list(@{$topics{$_}}); } keys(%topics));
+            push(@sent, [$k->post(int($l), 0, $body), \%in]);
+            if (!defined($sent[scalar(@sent) - 1]->[0])) { $why = $k->why(); }
+        }
+        my int $lost_number = 0;
+        foreach my $s (@sent) {
+            my $in = $s->[1];
+            my $r = $k->receive($s->[0], 30);
+            if (defined($r)) {
+                my int $n = $r->count(6);
+                while ($n-- > 0) {
+                    my str $t = $r->name();
+                    my int $m = $r->count(30);
+                    while ($m-- > 0) {
+                        my str $name = $t . " " . $r->i32();
+                        my int $e = $r->i16();
+                        my int $offset = $r->i64_value();
+                        $r->skip(16);
+                        my $q = $in->{$name};
+                        if (!defined($q)) { next; }
+                        delete($in->{$name});
+                        my $b = $q->{"batches"}->[0];
+                        if (!$e || $e == 46) {
+                            $self->{"next"}->{$name} = ($b->{"sequence"} + scalar(@{$b->{"records"}})) & 2147483647;
+                            shift(@{$q->{"batches"}});
+                            report($self, $q, $b, $e ? -1 : $offset, undef, \%bad);
+                        } elsif (Kafka::Lite::passes($e)) {
+                            if ($e == 7 || $e == 20) { $b->{"unknown"} = 1; }
+                            $why = "topic " . $t . ": " . Kafka::Lite::error_name($e);
+                            $retry = 1;
+                            $look{$t} = 1;
+                        } elsif ($e == 10 && scalar(@{$b->{"records"}}) > 1 && !$b->{"unknown"}) {
+                            # too large together: in two halves
+                            shift(@{$q->{"batches"}});
+                            unshift(@{$q->{"batches"}}, halves($b));
+                        } else {
+                            if ($e == 45 || $e == 47 || $e == 59 || $b->{"unknown"}) { $lost_number = 1; }
+                            shift(@{$q->{"batches"}});
+                            report($self, $q, $b, -1, Kafka::Lite::error_name($e), \%bad);
+                        }
+                    }
+                }
+            } else { $why = $k->why(); }
+            # no answer for these
+            foreach my str $name (keys(%{$in})) {
+                my $q = $in->{$name};
+                if (defined($s->[0])) { $q->{"batches"}->[0]->{"unknown"} = 1; }
+                $retry = 1;
+                $look{$q->{"topic"}} = 1;
+            }
+        }
+        $self->{"used"} = core::mono_ms();
+        if ($lost_number || ($retry && core::mono_ms() > $end)) {
+            # what is left cannot be numbered so that nothing comes twice
+            foreach my $q (values(%{$self->{"queue"}})) {
+                foreach my $b (@{$q->{"batches"}}) { report($self, $q, $b, -1, ($lost_number ? "stopped after another error" : "gave up: " . $why) . ($b->{"unknown"} ? "; it is not known if it was written" : ""), \%bad); }
+                $q->{"batches"} = [];
+            }
+            $self->{"id"} = -1;
+            last;
+        }
+        if ($retry) {
+            core::usleep($pause);
+            $pause = $pause < 800000 ? $pause * 2 : 1000000;
+            my array @names = keys(%look);
+            $k->look_again(\@names);
+        }
+    }
+    $self->{"queue"} = {};
+    foreach my $c (@{$bad{"calls"}}) { $self->{"report"}->($c); }
+    if ($bad{"count"} && !defined($self->{"report"})) { Kafka::Lite::problem($bad{"count"} . ($bad{"count"} == 1 ? " record was" : " records were") . " not written, " . ($bad{"count"} == 1 ? "" : "the first to ") . $bad{"first"}); }
+}
+
+func close(scalar $self) void {
+    if ($self->{"closed"}) { return; }
+    $self->flush();
+    $self->{"closed"} = 1;
+}

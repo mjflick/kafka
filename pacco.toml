@@ -1,0 +1,9 @@
+[package]
+name = "kafka"
+version = "1.0.0"
+description = "Client for Apache Kafka: an idempotent producer and a consumer with groups; TLS and SASL logins"
+license = "GPL-2.0"
+keywords = ["kafka", "messaging", "stream", "queue"]
+owners = ["mjflick"]
+
+[dependencies]

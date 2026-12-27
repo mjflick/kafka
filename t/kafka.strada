@@ -1,0 +1,188 @@
+/*
+ This file is part of kafka, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+# Without Kafka: numbers, batches written by other clients, sharing of partitions, wrong arguments, servers that are none
+use IO::Socket::IP;
+use Kafka::Lite;
+use Kafka::Lite::Consumer;
+use Kafka::Lite::Producer;
+use Kafka::Lite::Scram;
+use Kafka::Lite::Wire;
+use Test;
+
+func un(str $h) str { return core::pack("H*", $h); }
+
+func read_all(str $data) array {
+    my array @r = ();
+    Kafka::Lite::Wire::each_batch($data, func ($b) { push(@r, $b->records("t", 0, 0, 10000000)); });
+    return @r;
+}
+
+func vectors() array {
+    return (
+        ["librdkafka-none", "00000000000000000000009c0000000002a61b8a9a0000000000020000018bcfe568000000018bcfe56802ffffffffffffffffffffffffffff0000000342000000046b303268656c6c6f2068656c6c6f2068656c6c6f2068656c6c6f2030003e000202013268656c6c6f2068656c6c6f2068656c6c6f2068656c6c6f20310050000404046b323268656c6c6f2068656c6c6f2068656c6c6f2068656c6c6f20320402680278027501", "0 0 k0 hello hello hello hello 0 / 1 1 - hello hello hello hello 1 / 2 2 k2 hello hello hello hello 2 h=x u=undef"],
+        ["librdkafka-gzip", "00000000000000000000007200000000029e06f5a10001000000020000018bcfe568000000018bcfe56802ffffffffffffffffffffffffffff000000031f8b08000000000000037362606060c93630ca48cdc9c957c0240d18ec1898981871ca1b320430b0b0b0641be15461c4c294c154c154ca08005fdfe3ac6b000000", "0 0 k0 hello hello hello hello 0 / 1 1 - hello hello hello hello 1 / 2 2 k2 hello hello hello hello 2 h=x u=undef"],
+        ["librdkafka-snappy", "0000000000000000000000690000000002386074b60002000000020000018bcfe568000000018bcfe56802ffffffffffffffffffffffffffff000000036b3442000000046b303268656c6c6f204606001c30003e0002020132461a00091220310050000404046b3262220020320402680278027501", "0 0 k0 hello hello hello hello 0 / 1 1 - hello hello hello hello 1 / 2 2 k2 hello hello hello hello 2 h=x u=undef"],
+        ["librdkafka-lz4", "00000000000000000000007300000000029786f5010003000000020000018bcfe568000000018bcfe56802ffffffffffffffffffffffffffff0000000304224d1860408233000000ee42000000046b303268656c6c6f2006007f30003e000202012000069f310050000404046b322200069032040268027802750100000000", "0 0 k0 hello hello hello hello 0 / 1 1 - hello hello hello hello 1 / 2 2 k2 hello hello hello hello 2 h=x u=undef"],
+        ["java-snappy", "0000000000000000000000630000000002b1804d7e000200000001000001a2b581c3fd000001a2b581c5a700000000000000120000000000000000000282534e415050590000000001000000010000001e43284000000001346a617661204e05001831004200d406026a2200043200", "0 141 - java java java java java 1 / 1 567 - java java java java java 2"],
+        ["java-lz4", "00000000000000000000006000000000028d9ccb05000300000001000001a2b58214f7000001a2b58215cb00000000000000140000000000000000000204224d1860408220000000bf4000000001346a617661200500017f31004200a8030222000550766120320000000000", "0 871 - java java java java java 1 / 1 83 - java java java java java 2"]
+    );
+}
+
+func wire() void {
+    foreach my int $n (0, -1, 1, 63, 64, -64, -65, 300, 2147483647, -2147483648, 9223372036854775807, 0 - 9223372036854775807) { Test::is(Kafka::Lite::Wire::reader(Kafka::Lite::Wire::varint($n))->varint_value(), $n); }
+    Test::is(Kafka::Lite::Wire::crc32c("123456789"), 3808858755);
+    my $r = Kafka::Lite::Wire::reader(Kafka::Lite::Wire::text("\x{E9}") . Kafka::Lite::Wire::text(undef) . Kafka::Lite::Wire::blob("ab") . Kafka::Lite::Wire::blob(undef) . Kafka::Lite::Wire::i64(-5) . core::pack("nN", 65535, 4294967294));
+    Test::is(join("|", $r->text_or_undef(), $r->text_or_undef() // "undef", $r->blob_or_undef(), $r->blob_or_undef() // "undef", $r->i64_value(), $r->i16(), $r->i32(), $r->left()), "\x{E9}|undef|ab|undef|-5|-1|-2|0");
+    Test::throws(func () { $r->i8(); }, "damaged");
+    Test::throws(func () { Kafka::Lite::Wire::reader(core::pack("N", 2000000000) . "abc")->count(); }, "damaged");
+    Test::throws(func () { Kafka::Lite::Wire::reader(core::byte(255) x 12)->varint_value(); }, "damaged");
+
+    # made by librdkafka and by Kafka's Java client
+    foreach my $x (vectors()) {
+        my array @l = read_all(un($x->[1]));
+        Test::is(join(" / ", map { $_->{"offset"} . " " . $_->{"timestamp"} % 1000 . " " . ($_->{"key"} // "-") . " " . $_->{"value"} . join("", map { " " . $_->[0] . "=" . ($_->[1] // "undef"); } @{$_->{"headers"}}); } @l), $x->[2], $x->[0]);
+    }
+
+    my array @in = map { [$_ % 3 ? "k" . $_ : undef, $_ % 5 ? "v" x $_ : undef, $_ % 2 ? [["h", "1"], ["h", undef]] : [], 1000 + $_ * ($_ % 2 ? 1 : -1)]; } (1 .. 200);
+    foreach my int $z (0, 1) {
+        my str $b = Kafka::Lite::Wire::batch(\@in, gzip => $z, id => 5, epoch => 1, sequence => 7);
+        my array @out = read_all($b . $b . core::byte_substr($b, 0, 100));
+        Test::is(scalar(@out), 400, "a batch that is cut off is left out");
+        my int $bad = 0;
+        foreach my int $i (0 .. 199) {
+            my $a = $in[$i];
+            my $o = $out[$i];
+            if (($a->[0] // "undef") ne ($o->{"key"} // "undef") || ($a->[1] // "undef") ne ($o->{"value"} // "undef") || scalar(@{$a->[2]}) != scalar(@{$o->{"headers"}}) || $a->[3] != $o->{"timestamp"} || $o->{"offset"} != $i) { $bad++; }
+        }
+        Test::is($bad, 0);
+        Test::throws(func () { read_all(core::byte_substr($b, 0, 90) . "X" . core::byte_substr($b, 91, core::byte_length($b) - 91)); }, "checksum");
+    }
+    # damage behind a checksum that is right
+    core::srand(7);
+    my int $odd = 0;
+    foreach my $x (vectors()) {
+        my str $d = un($x->[1]);
+        foreach my int $i (1 .. 150) {
+            my int $p = 21 + int(math::rand() * (core::byte_length($d) - 21));
+            my str $rest = core::byte_substr($d, 21, $p - 21) . core::byte(int(math::rand() * 256)) . core::byte_substr($d, $p + 1, core::byte_length($d) - $p - 1);
+            try { read_all(core::byte_substr($d, 0, 17) . core::pack("N", Kafka::Lite::Wire::crc32c($rest)) . $rest); } catch ($e) { if (index($e, "Kafka::Lite: ") != 0) { $odd++; Test::diag("" . $e); } }
+        }
+    }
+    Test::is($odd, 0, "damaged batches");
+    Test::throws(func () { Kafka::Lite::Wire::unsnappy(un("ffffffff0f00"), 1000); }, "larger than 1000");
+    Test::throws(func () { Kafka::Lite::Wire::unlz4(un("04224d18604082" . "0f000000" . "1f610100ffffffffffffffffffff00" . "00000000"), 1000); }, "larger than 1000");
+    Test::throws(func () { read_all(core::byte(0) x 11 . core::byte(20) . core::byte(0) x 4 . core::byte(1) . core::byte(0) x 30); }, "old format 1");
+}
+
+func parts() void {
+    # murmur2 as Kafka's Java client has it, computed with another program
+    foreach my $x (["", 275646681], ["a", 584102524], ["ab", 316155434], ["abc", 479470107], ["abcd", 823834100], ["customer 7", 1596206702], [un("fafbfcfdfeff"), 1670267735]) { Test::is(Kafka::Lite::Producer::key_hash($x->[0]), $x->[1]); }
+    my $show = func (str $way, scalar $m, scalar $n) {
+        my $r = Kafka::Lite::Consumer::share($way, $m, $n);
+        return join(" ", map { my $x = $r->{$_}; $_ . ":" . join(";", map { $_ . "=" . join(",", @{$x->{$_}}); } sort(keys(%{$x}))); } sort(keys(%{$r})));
+    };
+    # the examples in the documentation of Kafka's RangeAssignor and RoundRobinAssignor
+    my $both = { C0 => ["t0", "t1"], C1 => ["t0", "t1"] };
+    Test::is($show->("range", $both, { t0 => 3, t1 => 3 }), "C0:t0=0,1;t1=0,1 C1:t0=2;t1=2");
+    Test::is($show->("roundrobin", $both, { t0 => 3, t1 => 3 }), "C0:t0=0,2;t1=1 C1:t0=1;t1=0,2");
+    Test::is($show->("roundrobin", { C0 => ["t0"], C1 => ["t0", "t1"], C2 => ["t0", "t1", "t2"] }, { t0 => 1, t1 => 2, t2 => 3 }), "C0:t0=0 C1:t1=0 C2:t1=1;t2=0,1,2");
+    Test::is($show->("range", { a => ["t"], b => ["t"], c => ["t"] }, { t => 2 }), "a:t=0 b:t=1 c:");
+
+    # RFC 7677
+    my $s = Kafka::Lite::Scram->new("SCRAM-SHA-256", "user", "pencil");
+    $s->{"bare"} = "n=user,r=rOprNGfwEbeRWgbNEkqO";
+    Test::is($s->final("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF\$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"), "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF\$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
+    $s->check("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
+    Test::throws(func () { $s->check("v=6rri"); }, "may be a false one");
+    Test::throws(func () { Kafka::Lite::Scram->new("SCRAM-SHA-512", "u", "p"); }, "use Kafka::Lite::SHA512");
+}
+
+func mistakes() void {
+    my $m = func (str $why, scalar $f) { Test::throws($f, $why); };
+    $m->("brokers is needed", func () { Kafka::Lite->new(); });
+    $m->("no HOST:PORT", func () { Kafka::Lite->new(brokers => "a:b:c"); });
+    $m->("no option 'broker'", func () { Kafka::Lite->new(broker => "a"); });
+    $m->("mechanism must be", func () { Kafka::Lite->new(brokers => "a", sasl => { mechanism => "GSSAPI" }); });
+    $m->("needs user and", func () { Kafka::Lite->new(brokers => "a", sasl => { mechanism => "PLAIN" }); });
+    my $k = Kafka::Lite->new(brokers => "127.0.0.1:1,[::1]:1", timeout => 1);
+    $m->("^Kafka::Lite: no broker can be reached: cannot connect to", func () { $k->topics(); });
+    $m->("no name for a topic", func () { $k->create_topic("a b"); });
+    $m->("partitions must", func () { $k->create_topic("a", partitions => 0); });
+    $m->("compression must", func () { $k->producer(compression => "lz4"); });
+    $m->("no option 'acks'", func () { $k->producer(acks => 1); });
+    my $p = $k->producer();
+    $m->("no name for a topic", func () { $p->send(undef, "x"); });
+    $m->("not a reference", func () { $p->send("t", [1]); });
+    $m->("no option 'keys'", func () { $p->send("t", "x", keys => 1); });
+    $m->("NAME, VALUE", func () { $p->send("t", "x", headers => ["a"]); });
+    $m->("no broker can be reached", func () { $p->send("t", "x"); });
+    $m->("either topics or partitions", func () { $k->consumer(group => "g"); });
+    $m->("either topics or partitions", func () { $k->consumer(topics => ["a"], partitions => { a => [0] }); });
+    $m->("array of names", func () { $k->consumer(topics => "a"); });
+    $m->("offset_reset must", func () { $k->consumer(topics => ["a"], offset_reset => "first"); });
+    $m->("isolation must", func () { $k->consumer(topics => ["a"], isolation => 1); });
+    $m->("on_assign must", func () { $k->consumer(topics => ["a"], on_assign => 1); });
+    $m->("array of numbers", func () { $k->consumer(partitions => { a => 0 }); });
+    my $c = $k->consumer(topics => ["a"], group => "g");
+    $m->("poll: the time", func () { $c->poll(-1); });
+    $m->("run needs", func () { $c->run(undef); });
+    $m->("not with this consumer", func () { $c->commit({ a => { 0 => 1 } }); });
+    $c->close();
+    core::flush(STDOUT);
+    my int $pid = core::fork();
+    if ($pid == 0) { my int $ok = 1; try { $k->topics(); } catch ($e) { $ok = index($e, "before fork()") > 0 ? 0 : 1; } core::_exit($ok); }
+    Test::is(core::waitpid($pid, 0), 0, "after fork");
+}
+
+# servers that are not Kafka
+func strange() void {
+    my $l = IO::Socket::IP->new(Listen => 5, LocalHost => "127.0.0.1", LocalPort => 0);
+    my int $port = $l->sockport();
+    core::flush(STDOUT);
+    my int $pid = core::fork();
+    if ($pid == 0) {
+        my int $n = 0;
+        while (1) {
+            my $s = $l->accept();
+            my $h = $s->read_bytes(12);
+            my array @h = core::unpack("NnnN", $h);
+            $s->read_bytes($h[0] - 8);
+            my int $how = int($n / 2);
+            $n++;
+            if ($how == 0) { $s->send("HTTP/1.1 400 Bad Request\r\n\r\n"); }
+            elsif ($how == 1) { $s->send(core::pack("NN", 2000000000, $h[3])); }
+            elsif ($how == 2) { $s->send(core::pack("NNnN", 10, $h[3], 0, 1000000)); }
+            elsif ($how == 3) { $s->send(core::pack("NNnNnnn", 16, $h[3], 0, 1, 0, 0, 1)); }
+            elsif ($how == 4) { core::usleep(600000); }
+            $s->close();
+        }
+    }
+    $l->close();
+    my $k = Kafka::Lite->new(brokers => "127.0.0.1:" . $port, connect_timeout => 0.3);
+    foreach my $x (["not that of Kafka", 2], ["not that of Kafka", 2], ["a damaged answer", 1], ["a damaged answer", 1], ["too old or too new", 1], ["too old or too new", 1], ["in time", 2], ["closed the connection", 2]) { Test::throws(func () { $k->topics(); }, "^Kafka::Lite: .*" . $x->[0]); }
+    core::kill($pid, 9);
+    core::waitpid($pid, 0);
+}
+
+func main() int {
+    wire();
+    parts();
+    mistakes();
+    strange();
+    return Test::done_testing();
+}

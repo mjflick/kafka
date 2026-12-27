@@ -1,0 +1,495 @@
+/*
+ This file is part of kafka, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+=head1 NAME
+
+Kafka::Lite - send records to Apache Kafka and read them
+
+=head1 SYNOPSIS
+
+    use Kafka::Lite;
+
+    my $kafka = Kafka::Lite->new(brokers => "localhost:9092");
+    if (!scalar(grep { $_ eq "orders"; } $kafka->topics())) { $kafka->create_topic("orders", partitions => 3); }
+
+    my $p = $kafka->producer();
+    $p->send("orders", "first order", key => "customer 7");
+    $p->send("orders", "second order", key => "customer 7", headers => { source => "web" });
+    $p->flush();                             # now they are with Kafka, or this throws
+
+    my $c = $kafka->consumer(group => "billing", topics => ["orders"], offset_reset => "earliest");
+    foreach my $r ($c->poll(15)) {
+        say($r->{"key"} . ": " . $r->{"value"});
+    }
+    $c->close();                             # says how far it came, and leaves the group
+
+=head1 DESCRIPTION
+
+A client in Strada for what most programs do: writing without loss and without doubles, reading alone or in a group. See L</LIMITS> for the rest.
+
+=head2 Kafka::Lite->new(%o)
+
+    brokers           "host:9092,host2:9092" or a reference to an array: some of the brokers, they know the others
+    client_id         a name for the logs of Kafka, "strada"
+    tls               1, or a hash reference with options of IO::Socket::SSL such as SSL_ca_file
+    sasl              { mechanism => "PLAIN", user => "u", password => "p" }; also "SCRAM-SHA-256", and
+                      "SCRAM-SHA-512" with "use Kafka::Lite::SHA512;"
+    connect_timeout   seconds, 10
+    timeout           seconds that an answer may take, 30
+
+For TLS the program must say C<use IO::Socket::SSL;>. Nothing is connected yet.
+
+=over 4
+
+=item producer(%o)
+
+A L<Kafka::Lite::Producer>.
+
+=item consumer(%o)
+
+A L<Kafka::Lite::Consumer>.
+
+=item topics()
+
+The names of all topics except Kafka's own.
+
+=item partitions(TOPIC)
+
+A list of hash references with C<id>, C<leader> (-1 if there is none now), C<replicas> and C<in_sync>, both arrays of broker numbers.
+
+=item offsets(TOPIC, PARTITION, WHEN)
+
+The first offset with C<"earliest">, the one that the next record will get with C<"latest">, or with a time in milliseconds the offset of the first record that is not
+older, -1 if there is none.
+
+=item create_topic(NAME, %o)
+
+Options: C<partitions> (1), C<replicas> (3, or 1 if there are fewer than three brokers), C<config>, a hash reference such as C<{ "retention.ms" =E<gt> 60000 }>.
+
+=item delete_topic(NAME)
+
+=item close()
+
+Closes the connections. Close producers and consumers before.
+
+=back
+
+An instance, with what was made from it, is for one thread and one process: after fork() make a new one in the child.
+
+=head2 Errors
+
+They are thrown as text: C<Kafka::Lite: topic orders: UNKNOWN_TOPIC_OR_PARTITION>. What may pass, such as a new leader or a lost connection, is tried again.
+
+=head1 LIMITS
+
+=over 4
+
+=item * Kafka 2.2 to 4; the consumer uses the classic protocol for groups, which Kafka 4 has too.
+
+=item * No transactions for writing (reading leaves out what was not committed).
+
+=item * Writes plain or gzip; reads plain, gzip, snappy and lz4, but not zstd.
+
+=item * No schema registry, Kerberos, OAuth, static group members, incremental rebalancing.
+
+=item * Nothing happens in the background: see L<Kafka::Lite::Consumer/HOW OFTEN TO CALL POLL>.
+
+=back
+
+=head1 SEE ALSO
+
+L<Kafka::Lite::Producer>, L<Kafka::Lite::Consumer>, L<https://kafka.apache.org/protocol>
+
+=cut
+
+package Kafka::Lite;
+
+version "1.0.0";
+
+use IO::Socket;
+use IO::Socket::IP;
+use Kafka::Lite::Consumer;
+use Kafka::Lite::Producer;
+use Kafka::Lite::Scram;
+use Kafka::Lite::Wire;
+
+# what this client speaks: number => version. All of them are in Kafka 2.2 to 4
+our hash %speaks = (0 => 7, 1 => 10, 2 => 2, 3 => 5, 8 => 5, 9 => 3, 10 => 1, 11 => 4, 12 => 1, 13 => 1, 14 => 1, 17 => 1, 19 => 2, 20 => 1, 22 => 0, 36 => 0);
+
+our hash %error_names = (-1 => "UNKNOWN_SERVER_ERROR", 1 => "OFFSET_OUT_OF_RANGE", 2 => "CORRUPT_MESSAGE", 3 => "UNKNOWN_TOPIC_OR_PARTITION", 4 => "INVALID_FETCH_SIZE", 5 => "LEADER_NOT_AVAILABLE", 6 => "NOT_LEADER_OR_FOLLOWER", 7 => "REQUEST_TIMED_OUT",
+    8 => "BROKER_NOT_AVAILABLE", 9 => "REPLICA_NOT_AVAILABLE", 10 => "MESSAGE_TOO_LARGE", 12 => "OFFSET_METADATA_TOO_LARGE", 13 => "NETWORK_EXCEPTION", 14 => "COORDINATOR_LOAD_IN_PROGRESS", 15 => "COORDINATOR_NOT_AVAILABLE", 16 => "NOT_COORDINATOR", 17 => "INVALID_TOPIC_EXCEPTION",
+    18 => "RECORD_LIST_TOO_LARGE", 19 => "NOT_ENOUGH_REPLICAS", 20 => "NOT_ENOUGH_REPLICAS_AFTER_APPEND", 21 => "INVALID_REQUIRED_ACKS", 22 => "ILLEGAL_GENERATION", 23 => "INCONSISTENT_GROUP_PROTOCOL", 24 => "INVALID_GROUP_ID", 25 => "UNKNOWN_MEMBER_ID", 26 => "INVALID_SESSION_TIMEOUT",
+    27 => "REBALANCE_IN_PROGRESS", 28 => "INVALID_COMMIT_OFFSET_SIZE", 29 => "TOPIC_AUTHORIZATION_FAILED", 30 => "GROUP_AUTHORIZATION_FAILED", 31 => "CLUSTER_AUTHORIZATION_FAILED", 32 => "INVALID_TIMESTAMP", 33 => "UNSUPPORTED_SASL_MECHANISM", 35 => "UNSUPPORTED_VERSION",
+    36 => "TOPIC_ALREADY_EXISTS", 37 => "INVALID_PARTITIONS", 38 => "INVALID_REPLICATION_FACTOR", 40 => "INVALID_CONFIG", 41 => "NOT_CONTROLLER", 42 => "INVALID_REQUEST", 43 => "UNSUPPORTED_FOR_MESSAGE_FORMAT", 44 => "POLICY_VIOLATION", 45 => "OUT_OF_ORDER_SEQUENCE_NUMBER",
+    46 => "DUPLICATE_SEQUENCE_NUMBER", 47 => "INVALID_PRODUCER_EPOCH", 53 => "TRANSACTIONAL_ID_AUTHORIZATION_FAILED", 55 => "OPERATION_NOT_ATTEMPTED", 56 => "KAFKA_STORAGE_ERROR", 58 => "SASL_AUTHENTICATION_FAILED", 59 => "UNKNOWN_PRODUCER_ID", 72 => "LISTENER_NOT_FOUND",
+    73 => "TOPIC_DELETION_DISABLED", 74 => "FENCED_LEADER_EPOCH", 75 => "UNKNOWN_LEADER_EPOCH", 76 => "UNSUPPORTED_COMPRESSION_TYPE", 78 => "OFFSET_NOT_AVAILABLE", 79 => "MEMBER_ID_REQUIRED", 81 => "GROUP_MAX_SIZE_REACHED", 87 => "INVALID_RECORD", 89 => "THROTTLING_QUOTA_EXCEEDED",
+    100 => "UNKNOWN_TOPIC_ID", 103 => "INCONSISTENT_TOPIC_ID");
+
+func problem(str $why) void { throw "Kafka::Lite: " . $why; }
+func error_name(int $n) str { return $error_names{$n} // "error " . $n; }
+
+# errors that go away with another leader or a little later
+func passes(int $n) int { return $n == 2 || $n == 3 || ($n >= 5 && $n <= 9) || $n == 13 || $n == 19 || $n == 20 || $n == 56 || ($n >= 74 && $n <= 75) || $n == 78 || $n == 100 || $n == 103 ? 1 : 0; }
+
+func check_options(str $what, scalar $o, array @known) void {
+    my hash %k = map { $_ => 1; } @known;
+    foreach my str $n (keys(%{$o})) { if (!exists($k{$n})) { problem($what . " has no option '" . $n . "'"); } }
+}
+
+func whole(scalar $v, str $what, int $min, int $max) int {
+    if (!defined($v) || ref($v) || "" . $v !~ /^-?\d{1,18}$/ || int($v) < $min || int($v) > $max) { problem($what . " must be a whole number from " . $min . " to " . $max . ", not '" . ($v // "undef") . "'"); }
+    return int($v);
+}
+
+func seconds(scalar $v, str $what, num $min = 0) num {
+    if (!defined($v) || ref($v) || "" . $v !~ /^\d{1,9}(?:\.\d+)?$/ || $v < $min) { problem($what . " must be a number of seconds" . ($min > 0 ? " from " . $min : "") . ", not '" . ($v // "undef") . "'"); }
+    return num($v);
+}
+
+func topic_name(scalar $t) str {
+    my str $n = "" . ($t // "");
+    if ($n !~ /^[A-Za-z0-9._-]{1,249}$/ || $n eq "." || $n eq "..") { problem("'" . $n . "' is no name for a topic"); }
+    return $n;
+}
+
+func new(str $class, hash %o) scalar {
+    check_options("new", \%o, "brokers", "client_id", "tls", "sasl", "connect_timeout", "timeout");
+    my $b = $o{"brokers"};
+    my array @l = ref($b) eq "ARRAY" ? @{$b} : split(",", "" . ($b // ""));
+    my array @seeds = ();
+    foreach my $h (@l) {
+        if ("" . ($h // "") !~ /^\s*(?:\[([0-9A-Fa-f:.]+)\]|([^:\[\]\s]+))(?::(\d{1,5}))?\s*$/) { problem("'" . ($h // "") . "' is no HOST:PORT"); }
+        my str $host = "" . ($1 // $2);
+        push(@seeds, [$host, whole($3 // 9092, "the port", 1, 65535)]);
+    }
+    if (!scalar(@seeds)) { problem("brokers is needed, such as \"localhost:9092\""); }
+    my $s = $o{"sasl"};
+    if (defined($s)) {
+        if (ref($s) ne "HASH") { problem("sasl must be a reference to a hash"); }
+        check_options("sasl", $s, "mechanism", "user", "password");
+        my str $m = "" . ($s->{"mechanism"} // "");
+        if ($m ne "PLAIN" && $m ne "SCRAM-SHA-256" && $m ne "SCRAM-SHA-512") { problem("sasl: the mechanism must be PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512, not '" . $m . "'"); }
+        if (!defined($s->{"user"}) || !defined($s->{"password"})) { problem("sasl needs user and password"); }
+        if (index($s->{"user"} . $s->{"password"}, "\0") >= 0) { problem("sasl: user and password cannot have NUL bytes"); }
+    }
+    if ($o{"tls"} && ref($o{"tls"}) && ref($o{"tls"}) ne "HASH") { problem("tls must be 1 or a reference to a hash"); }
+    my hash %h = ("seeds" => \@seeds, "client_id" => "" . ($o{"client_id"} // "strada"), "tls" => $o{"tls"}, "sasl" => $s, "connect_timeout" => seconds($o{"connect_timeout"} // 10, "connect_timeout", 0.001), "timeout" => seconds($o{"timeout"} // 30, "timeout", 0.001),
+        "links" => {}, "nodes" => {}, "topics" => {}, "number" => 0, "pid" => core::getpid(), "why" => "", "controller" => -1);
+    return bless(\%h, $class);
+}
+
+func producer(scalar $self, hash %o) scalar { return Kafka::Lite::Producer->new($self, \%o); }
+func consumer(scalar $self, hash %o) scalar { return Kafka::Lite::Consumer->new($self, \%o); }
+
+func close(scalar $self) void {
+    if ($self->{"pid"} == core::getpid()) { foreach my $l (values(%{$self->{"links"}})) { try { $l->{"sock"}->close(); } catch ($e) { } } }
+    $self->{"links"} = {};
+}
+
+# ---- connections ----
+# A link is a hash: sock, name. What goes wrong with one is thrown as "lost: ..." and the link is forgotten.
+
+private func lose(scalar $self, str $key, str $why) void {
+    my $l = $self->{"links"}->{$key};
+    if (defined($l)) { try { $l->{"sock"}->close(); } catch ($e) { } delete($self->{"links"}->{$key}); }
+    throw "lost: " . $why;
+}
+
+private func secure(scalar $sock, str $host, scalar $tls, num $timeout) scalar {
+    my scalar $class = "IO::Socket::SSL";
+    my int $there = 0;
+    try { $class->errstr(); $there = 1; } catch ($e) { $there = 0; }
+    if (!$there) { problem("for tls the program must say: use IO::Socket::SSL;"); }
+    my hash %o = ("SSL_hostname" => $host, "SSL_verifycn_name" => $host, "SSL_verify_mode" => 1, "Timeout" => $timeout);
+    if (ref($tls) eq "HASH") { foreach my str $k (keys(%{$tls})) { $o{$k} = $tls->{$k}; } }
+    my $s = $class->start_SSL($sock, %o);
+    if (!defined($s)) { throw "lost: no TLS with " . $host . ": " . $class->errstr(); }
+    return $s;
+}
+
+private func write_to(scalar $self, str $key, int $api, int $version, str $body) int {
+    $self->{"number"} = ($self->{"number"} + 1) & 1073741823;
+    my str $b = core::pack("nnN", $api, $version, $self->{"number"}) . Kafka::Lite::Wire::text($self->{"client_id"}) . $body;
+    if (!defined($self->{"links"}->{$key}->{"sock"}->send(core::pack("N", core::byte_length($b)) . $b))) { lose($self, $key, "the connection to " . $key . " broke"); }
+    return $self->{"number"};
+}
+
+private func read_from(scalar $self, str $key, int $number, num $timeout) scalar {
+    my $l = $self->{"links"}->{$key};
+    if (!defined($l)) { throw "lost: the connection to " . $key . " broke"; }
+    my $sock = $l->{"sock"};
+    $sock->timeout($timeout);
+    my $h = $sock->read_bytes(8);
+    if (!defined($h) || core::byte_length($h) < 8) { lose($self, $key, $sock->timed_out() ? "no answer from " . $key . " in time" : $key . " closed the connection"); }
+    my array @n = core::unpack("NN", $h);
+    if ($n[1] != $number || $n[0] < 4 || $n[0] > 1073741824) { lose($self, $key, "the answer of " . $key . " is not that of Kafka"); }
+    my $b = $n[0] > 4 ? $sock->read_bytes($n[0] - 4) : "";
+    if (!defined($b) || core::byte_length($b) < $n[0] - 4) { lose($self, $key, "the connection to " . $key . " broke"); }
+    return Kafka::Lite::Wire::reader($b);
+}
+
+private func login(scalar $self, str $key) void {
+    my $s = $self->{"sasl"};
+    my str $m = $s->{"mechanism"};
+    my num $t = $self->{"connect_timeout"};
+    my $r = read_from($self, $key, write_to($self, $key, 17, 1, Kafka::Lite::Wire::text($m)), $t);
+    if ($r->i16() != 0) {
+        my array @l = ();
+        my int $n = $r->count(2);
+        while ($n-- > 0) { push(@l, $r->name()); }
+        problem("login: " . $key . " does not take " . $m . " but " . (scalar(@l) ? join(", ", @l) : "nothing else"));
+    }
+    my $scram = $m eq "PLAIN" ? undef : Kafka::Lite::Scram->new($m, "" . $s->{"user"}, "" . $s->{"password"});
+    my str $say = defined($scram) ? $scram->first() : core::pack("a*", "\0" . $s->{"user"} . "\0" . $s->{"password"});
+    for (my int $step = 0; $step < (defined($scram) ? 2 : 1); $step++) {
+        $r = read_from($self, $key, write_to($self, $key, 36, 0, Kafka::Lite::Wire::blob($say)), $t);
+        my int $e = $r->i16();
+        my str $why = $r->name();
+        if ($e) { problem("login as " . $s->{"user"} . ": " . ($why ne "" ? $why : error_name($e))); }
+        my str $answer = "" . ($r->blob_or_undef() // "");
+        if (defined($scram)) { if ($step == 0) { $say = $scram->final($answer); } else { $scram->check($answer); } }
+    }
+}
+
+private func open_link(scalar $self, str $host, int $port) str {
+    if ($self->{"pid"} != core::getpid()) { problem("this was made before fork(); make a new Kafka::Lite in the child"); }
+    my str $key = $host . ":" . $port;
+    my num $t = $self->{"connect_timeout"};
+    if (defined($self->{"links"}->{$key})) { return $key; }
+    my $s = IO::Socket::IP->new(PeerHost => $host, PeerPort => $port, Timeout => $t);
+    if (!defined($s)) { throw "lost: cannot connect to " . $key . ": " . IO::Socket::errstr(); }
+    core::setsockopt($s->handle(), 6, 1, 1);
+    if ($self->{"tls"}) { $s = secure($s, $host, $self->{"tls"}, $t); }
+    $self->{"links"}->{$key} = { sock => $s };
+    my int $ok = 0;
+    try {
+        my $r = read_from($self, $key, write_to($self, $key, 18, 0, ""), $t);
+        if ($r->i16() != 0) { problem($key . " does not say what it can"); }
+        my hash %can = ();
+        my int $n = $r->count(6);
+        while ($n-- > 0) { my int $a = $r->i16(); my int $min = $r->i16(); $can{$a} = [$min, $r->i16()]; }
+        foreach my $a (keys(%speaks)) {
+            if (($a == 17 || $a == 36) && !defined($self->{"sasl"})) { next; }
+            if (!defined($can{$a}) || $can{$a}->[0] > $speaks{$a} || $can{$a}->[1] < $speaks{$a}) { problem($key . " is too old or too new for this client (request " . $a . ")"); }
+        }
+        if (defined($self->{"sasl"})) { login($self, $key); }
+        $ok = 1;
+    } catch ($e) {
+        if (defined($self->{"links"}->{$key})) { $self->{"links"}->{$key}->{"sock"}->close(); delete($self->{"links"}->{$key}); }
+        throw $e;
+    }
+    return $key;
+}
+
+private func key_of(scalar $self, int $node) str {
+    my $n = $self->{"nodes"}->{$node};
+    if (!defined($n)) { throw "lost: broker " . $node . " is not known"; }
+    return open_link($self, $n->[0], $n->[1]);
+}
+
+# Sends to a broker (NODE is its number, or -1 for any) and gives a ticket for receive(); undef if that did not work, and why() says why
+func post(scalar $self, int $node, int $api, str $body) scalar {
+    my str $why = "";
+    if ($node >= 0) {
+        try { my str $k = key_of($self, $node); return [$k, write_to($self, $k, $api, $speaks{$api}, $body)]; }
+        catch ($e) { $why = "" . $e; }
+        if (index($why, "lost: ") != 0) { throw $why; }
+        $self->{"why"} = substr($why, 6);
+        return undef;
+    }
+    my array @all = (values(%{$self->{"nodes"}}), @{$self->{"seeds"}});
+    # one that is connected already
+    my array @known = grep { defined($self->{"links"}->{$_->[0] . ":" . $_->[1]}); } @all;
+    foreach my $n (@known, @all) {
+        try { my str $k = open_link($self, $n->[0], $n->[1]); return [$k, write_to($self, $k, $api, $speaks{$api}, $body)]; }
+        catch ($e) { $why = "" . $e; }
+        if (index($why, "lost: ") != 0) { throw $why; }
+        $self->{"why"} = substr($why, 6);
+    }
+    return undef;
+}
+
+func receive(scalar $self, scalar $ticket, num $more = 0) scalar {
+    if (!defined($ticket)) { return undef; }
+    my str $why = "";
+    try { return read_from($self, $ticket->[0], $ticket->[1], $self->{"timeout"} + $more); } catch ($e) { $why = "" . $e; }
+    if (index($why, "lost: ") != 0) { throw $why; }
+    $self->{"why"} = substr($why, 6);
+    return undef;
+}
+
+func call(scalar $self, int $node, int $api, str $body, num $more = 0) scalar { return $self->receive($self->post($node, $api, $body), $more); }
+func why(scalar $self) str { return $self->{"why"}; }
+
+# ---- topics ----
+
+# asks for topics (undef: all) and remembers their partitions; gives a hash of errors by topic
+func refresh(scalar $self, scalar $names) scalar {
+    my str $b = (defined($names) ? Kafka::Lite::Wire::list(map { Kafka::Lite::Wire::text($_); } @{$names}) : core::pack("N", 4294967295)) . core::byte(0);
+    my $r = undef;
+    # an old connection may be dead: a second try makes a new one
+    foreach my int $i (1 .. 2) { if (!defined($r)) { $r = $self->call(-1, 3, $b); } }
+    if (!defined($r)) { problem("no broker can be reached: " . $self->{"why"}); }
+    $r->skip(4);
+    my hash %nodes = ();
+    my int $n = $r->count(12);
+    while ($n-- > 0) { my int $id = $r->i32(); my str $h = $r->name(); $nodes{$id} = [$h, $r->i32()]; $r->name(); }
+    $self->{"nodes"} = \%nodes;
+    $r->name();
+    $self->{"controller"} = $r->i32();
+    my hash %bad = ();
+    $n = $r->count(9);
+    while ($n-- > 0) {
+        my int $e = $r->i16();
+        my str $name = $r->name();
+        my int $inside = $r->i8();
+        my hash %p = ();
+        my int $c = $r->count(22);
+        while ($c-- > 0) {
+            $r->skip(2);
+            my int $id = $r->i32();
+            my int $leader = $r->i32();
+            my array @l = ([], [], []);
+            foreach my int $k (0 .. 2) { my int $m = $r->count(4); while ($m-- > 0) { push(@{$l[$k]}, $r->i32()); } }
+            $p{$id} = { id => $id, leader => $leader, replicas => $l[0], in_sync => $l[1] };
+        }
+        if ($e && $e != 5) { $bad{$name} = $e; delete($self->{"topics"}->{$name}); next; }
+        $self->{"topics"}->{$name} = { partitions => \%p, inside => $inside, at => core::mono_ms() };
+    }
+    return \%bad;
+}
+
+# the partitions of a topic by number; asks if it is not known yet. A new topic needs a moment until every broker knows it
+func partitions_of(scalar $self, str $topic) scalar {
+    my int $end = core::mono_ms() + 5000;
+    while (!defined($self->{"topics"}->{$topic})) {
+        my $bad = $self->refresh([$topic]);
+        my int $e = $bad->{$topic} // 0;
+        if ($e && (!passes($e) || core::mono_ms() > $end)) { problem("topic " . $topic . ": " . error_name($e)); }
+        if ($e) { core::usleep(200000); }
+    }
+    my $t = $self->{"topics"}->{$topic};
+    if (core::mono_ms() - $t->{"at"} > 300000) { $t->{"at"} = core::mono_ms(); $self->look_again([$topic]); }
+    return ($self->{"topics"}->{$topic} // $t)->{"partitions"};
+}
+
+# after an error, or when what is known is old: failing does no harm
+func look_again(scalar $self, scalar $names) int {
+    try { $self->refresh($names); return 1; } catch ($e) { if (index($e, "no broker can be reached") < 0) { throw $e; } }
+    return 0;
+}
+
+func leader(scalar $self, str $topic, int $partition) int { my $p = $self->partitions_of($topic)->{$partition}; return defined($p) ? $p->{"leader"} : -1; }
+
+func topics(scalar $self) array {
+    $self->{"topics"} = {};
+    $self->refresh(undef);
+    my $t = $self->{"topics"};
+    return sort(grep { !$t->{$_}->{"inside"}; } keys(%{$t}));
+}
+
+func partitions(scalar $self, scalar $topic) array {
+    my str $t = topic_name($topic);
+    delete($self->{"topics"}->{$t});
+    my $p = $self->partitions_of($t);
+    return map { $p->{$_}; } sort { $a <=> $b } keys(%{$p});
+}
+
+# WANT: { TOPIC => { PARTITION => TIME } }, -1 the end and -2 the beginning; gives the same with offsets
+func find_offsets(scalar $self, scalar $want, int $committed, int $end) scalar {
+    my hash %got = ();
+    my array @todo = ();
+    foreach my str $t (keys(%{$want})) { $got{$t} = {}; foreach my $p (keys(%{$want->{$t}})) { push(@todo, [$t, int($p)]); } }
+    my str $why = "";
+    while (scalar(@todo)) {
+        my hash %by = ();
+        my array @again = ();
+        foreach my $x (@todo) { my int $l = $self->leader($x->[0], $x->[1]); if ($l < 0) { $why = "partition " . $x->[1] . " of " . $x->[0] . " has no leader"; push(@again, $x); } else { push(@{$by{$l}}, $x); } }
+        foreach my $l (keys(%by)) {
+            my str $b = core::pack("N", 4294967295) . core::byte($committed) . Kafka::Lite::Wire::list(map { Kafka::Lite::Wire::text($_->[0]) . Kafka::Lite::Wire::list(core::pack("N", $_->[1]) . Kafka::Lite::Wire::i64(int($want->{$_->[0]}->{$_->[1]}))); } @{$by{$l}});
+            my $r = $self->call(int($l), 2, $b);
+            if (!defined($r)) { $why = $self->{"why"}; push(@again, @{$by{$l}}); next; }
+            $r->skip(4);
+            my int $n = $r->count(6);
+            while ($n-- > 0) {
+                my str $t = $r->name();
+                my int $m = $r->count(22);
+                while ($m-- > 0) {
+                    my int $p = $r->i32();
+                    my int $e = $r->i16();
+                    $r->skip(8);
+                    my int $o = $r->i64_value();
+                    if (!$e) { $got{$t}->{$p} = $o; }
+                    elsif (passes($e)) { $why = "topic " . $t . ": " . error_name($e); push(@again, [$t, $p]); }
+                    else { problem("topic " . $t . ": " . error_name($e)); }
+                }
+            }
+        }
+        @todo = @again;
+        if (scalar(@todo)) {
+            if (core::mono_ms() > $end) { problem($why); }
+            core::usleep(200000);
+            my hash %t = map { $_->[0] => 1; } @todo;
+            foreach my str $t (keys(%t)) { delete($self->{"topics"}->{$t}); }
+        }
+    }
+    return \%got;
+}
+
+func offsets(scalar $self, scalar $topic, scalar $partition, scalar $when) int {
+    my str $t = topic_name($topic);
+    my int $p = whole($partition, "the partition", 0, 2147483647);
+    if (!defined($self->partitions_of($t)->{$p})) { delete($self->{"topics"}->{$t}); if (!defined($self->partitions_of($t)->{$p})) { problem("topic " . $t . " has no partition " . $p); } }
+    my int $w = "" . ($when // "") eq "earliest" ? -2 : ("" . ($when // "") eq "latest" ? -1 : whole($when, "the time", 0, 999999999999999999));
+    return $self->find_offsets({ $t => { $p => $w } }, 0, core::mono_ms() + int($self->{"timeout"} * 1000))->{$t}->{$p};
+}
+
+# create and delete go to the controller; with KRaft any broker takes them
+private func to_controller(scalar $self, int $api, str $body, str $what) scalar {
+    $self->refresh([]);
+    my $r = $self->call($self->{"controller"}, $api, $body, 30);
+    if (!defined($r)) { problem($what . ": " . $self->{"why"} . "; it is not known if it was done"); }
+    $r->skip(4);
+    $r->count(4);
+    $r->name();
+    return $r;
+}
+
+func create_topic(scalar $self, scalar $name, hash %o) void {
+    my str $t = topic_name($name);
+    check_options("create_topic", \%o, "partitions", "replicas", "config");
+    my int $p = whole($o{"partitions"} // 1, "partitions", 1, 1000000);
+    my int $c = 1;
+    if (defined($o{"replicas"})) { $c = whole($o{"replicas"}, "replicas", 1, 1000); }
+    else { $self->refresh([]); if (scalar(keys(%{$self->{"nodes"}})) >= 3) { $c = 3; } }
+    my $k = $o{"config"} // {};
+    if (ref($k) ne "HASH") { problem("config must be a reference to a hash"); }
+    my str $b = Kafka::Lite::Wire::list(Kafka::Lite::Wire::text($t) . core::pack("Nn", $p, $c) . core::pack("N", 0) . Kafka::Lite::Wire::list(map { Kafka::Lite::Wire::text($_) . Kafka::Lite::Wire::text($k->{$_}); } keys(%{$k}))) . core::pack("N", 30000) . core::byte(0);
+    my $r = to_controller($self, 19, $b, "create_topic " . $t);
+    my int $e = $r->i16();
+    my str $why = $r->name();
+    if ($e) { problem("create_topic " . $t . ": " . error_name($e) . ($why ne "" ? ": " . $why : "")); }
+    delete($self->{"topics"}->{$t});
+}
+
+func delete_topic(scalar $self, scalar $name) void {
+    my str $t = topic_name($name);
+    my $r = to_controller($self, 20, Kafka::Lite::Wire::list(Kafka::Lite::Wire::text($t)) . core::pack("N", 30000), "delete_topic " . $t);
+    my int $e = $r->i16();
+    if ($e) { problem("delete_topic " . $t . ": " . error_name($e)); }
+    delete($self->{"topics"}->{$t});
+}

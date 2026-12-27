@@ -1,0 +1,204 @@
+/*
+ This file is part of kafka, a package for the Strada Language.
+ Copyright (c) 2026 Michael J. Flickinger
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, version 2.
+
+ This program is distributed in the hope that it will be useful, but
+ WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ General Public License for more details.
+
+ You should have received a copy of the GNU General Public License
+ along with this program. If not, see <http://www.gnu.org/licenses/>.
+*/
+
+# Against Kafka: KAFKA_TEST_BROKERS=localhost:9092. Topics and groups that begin with "strada-test-" are made; the topics are deleted.
+# KAFKA_TEST_TLS (host:port), KAFKA_TEST_CA, KAFKA_TEST_USER and KAFKA_TEST_PASSWORD add a login with PLAIN over TLS.
+use IO::Socket::SSL;
+use JSON;
+use Kafka::Lite;
+use Test;
+
+# polls until N records are there or it takes too long
+func take(scalar $c, int $n, int $secs = 20) array {
+    my array @r = ();
+    my int $end = core::time() + $secs;
+    while (scalar(@r) < $n && core::time() < $end) { push(@r, $c->poll(0.5)); }
+    return @r;
+}
+
+func values_of(array @r) str { return join(",", map { $_->{"value"} // "undef"; } @r); }
+
+func basics(scalar $k, str $t) void {
+    $k->create_topic($t, partitions => 3, replicas => 1, config => { "max.message.bytes" => 100000, "retention.ms" => -1 });
+    Test::throws(func () { $k->create_topic($t); }, "^Kafka::Lite: create_topic .*: TOPIC_ALREADY_EXISTS");
+    Test::throws(func () { $k->create_topic($t . "x", config => { "no.such" => 1 }); }, "INVALID_CONFIG: ");
+    Test::ok(scalar(grep { $_ eq $t; } $k->topics()));
+    Test::is(join(",", map { $_->{"id"} . ($_->{"leader"} >= 0 ? "l" : "-") . scalar(@{$_->{"in_sync"}}); } $k->partitions($t)), "0l1,1l1,2l1");
+    Test::throws(func () { $k->partitions($t . "none"); }, "UNKNOWN_TOPIC_OR_PARTITION");
+
+    my array @said = ();
+    my $p = $k->producer(on_delivery => func ($r) { push(@said, $r); });
+    $p->send($t, "caf\x{E9} \x{4E2D}", key => "k\x{E9}", partition => 1, timestamp => 1700000000123, headers => [["a", "1"], ["a", core::byte(0) . core::byte(255)], ["n", undef]]);
+    $p->send($t, undef, key => "gone", partition => 1);
+    $p->send($t, "", partition => 1);
+    $p->send($t, "x" x 200000, partition => 1);
+    $p->send($t, "after", partition => 1);
+    Test::is($p->waiting(), 5);
+    $p->flush();
+    Test::is(join(" ", map { ($_->{"offset"} // "-") . ":" . ($_->{"error"} // "ok"); } @said), "0:ok 1:ok 2:ok -:MESSAGE_TOO_LARGE 3:ok", "only the one that is too large");
+    $p->close();
+    Test::throws(func () { $p->send($t, "x"); }, "is closed");
+    Test::is($k->offsets($t, 1, "earliest") . " " . $k->offsets($t, 1, "latest") . " " . $k->offsets($t, 0, "latest") . " " . $k->offsets($t, 1, 1700000000124) . " " . $k->offsets($t, 1, 1700000000123), "0 4 0 1 0");
+
+    my $c = $k->consumer(partitions => { $t => [1] }, offset_reset => "earliest");
+    my array @r = take($c, 4);
+    Test::is(scalar(@r), 4);
+    my $a = $r[0];
+    Test::is(join("|", $a->{"topic"}, $a->{"partition"}, $a->{"offset"}, $a->{"timestamp"}, $a->{"key"}, $a->{"value"}), join("|", $t, 1, 0, 1700000000123, core::pack("a*", "k\x{E9}"), core::pack("a*", "caf\x{E9} \x{4E2D}")));
+    Test::is(join("|", map { $_->[0] . "=" . (defined($_->[1]) ? core::byte_length($_->[1]) : "undef"); } @{$a->{"headers"}}), "a=1|a=2|n=undef");
+    Test::ok(!defined($r[1]->{"value"}) && defined($r[2]->{"value"}) && !defined($r[2]->{"key"}), "undef and empty");
+    $c->seek($t, 1, 2);
+    Test::is($c->position($t, 1), 2);
+    Test::is(values_of(take($c, 2)), ",after", "seek");
+    $c->seek($t, 1, "latest");
+    Test::is($c->position($t, 1), 4);
+    Test::is(scalar(@r = $c->poll(0.2)) + scalar(@r = $c->poll(0)), 0);
+    $c->seek($t, 1, 1000);
+    Test::is(scalar(@r = take($c, 4)), 4, "a place that does not exist: offset_reset");
+    Test::throws(func () { $c->seek($t, 0, 0); }, "is not with this consumer");
+    Test::throws(func () { $c->commit(); }, "needs a group");
+    $c->close();
+    Test::throws(func () { $c->poll(0); }, "is closed");
+    $c = $k->consumer(partitions => { $t => [1] }, offset_reset => "none");
+    Test::throws(func () { $c->poll(1); }, "no place to begin");
+    $c = $k->consumer(partitions => { $t => [7] });
+    Test::throws(func () { $c->poll(1); }, "has no partition 7");
+}
+
+func much(scalar $k, str $t) void {
+    foreach my str $z ("none", "gzip") {
+        $k->create_topic($t . $z, partitions => 4, replicas => 1);
+        my $p = $k->producer(compression => $z, buffer_bytes => 300000);
+        foreach my int $i (1 .. 20000) { $p->send($t . $z, "value " . $i, key => "k" . $i % 100); }
+        $p->close();
+        my $c = $k->consumer(topics => [$t . $z], offset_reset => "earliest", max_records => 700);
+        my hash %last = ();
+        my int $n = 0;
+        my int $bad = 0;
+        while ($n < 20000) {
+            my array @r = $c->poll(10);
+            if (!scalar(@r) || scalar(@r) > 700) { $bad++; last; }
+            foreach my $x (@r) {
+                $n++;
+                my int $i = int(substr($x->{"value"}, 6));
+                if (($last{$x->{"key"}} // 0) >= $i || $x->{"key"} ne "k" . $i % 100) { $bad++; }
+                $last{$x->{"key"}} = $i;
+            }
+        }
+        Test::is($n . " " . $bad, "20000 0", "20000 records, " . $z);
+        my int $sum = 0;
+        foreach my int $q (0 .. 3) { $sum += $k->offsets($t . $z, $q, "latest"); }
+        Test::is($sum, 20000, "none is there twice");
+        $k->delete_topic($t . $z);
+    }
+}
+
+func groups(scalar $k, str $t, str $brokers) void {
+    $k->create_topic($t, partitions => 4, replicas => 1);
+    my $p = $k->producer();
+    foreach my int $i (0 .. 39) { $p->send($t, "" . $i, partition => $i % 4); }
+    $p->flush();
+    my str $log = "";
+    my hash %o = (group => $t, topics => [$t], offset_reset => "earliest", session_timeout => 6);
+    my $a = $k->consumer(%o, on_assign => func ($l) { $log .= "+" . scalar(@{$l}); }, on_revoke => func ($l) { $log .= "-" . scalar(@{$l}); });
+    my array @r = take($a, 40);
+    Test::is(scalar(@r) . $log, "40+4", "a group of one has all");
+    Test::ok(!defined($a->committed($t, 0)));
+    $a->commit();
+    Test::is($a->committed($t, 0), 10);
+    # a second member, in another process
+    core::flush(STDOUT);
+    my int $pid = core::fork();
+    if ($pid == 0) {
+        my int $n = 0;
+        try {
+            my $mine = Kafka::Lite->new(brokers => $brokers);
+            my $b = $mine->consumer(%o);
+            my int $end = core::time() + 20;
+            while ($n < 10 && core::time() < $end) { $n += scalar(my @x = $b->poll(0.5)); }
+            $b->close();
+        } catch ($e) { say(STDERR, "child: " . $e); $n = 99; }
+        core::_exit($n);
+    }
+    my int $end = core::time() + 20;
+    while ($log ne "+4-4+2" && core::time() < $end) { $a->poll(0.2); }
+    Test::is($log, "+4-4+2", "a second one gets half");
+    foreach my int $i (40 .. 59) { $p->send($t, "" . $i, partition => $i % 4); }
+    $p->flush();
+    @r = take($a, 10);
+    Test::is(scalar(@r), 10);
+    Test::is(core::waitpid($pid, 0) >> 8, 10, "and the other half of the records");
+    while ($log ne "+4-4+2-2+4" && core::time() < $end) { push(@r, $a->poll(0.2)); }
+    Test::is($log . " " . scalar(@r), "+4-4+2-2+4 10", "it left: all are back, nothing comes twice");
+    $a->close();
+    Test::is($log, "+4-4+2-2+4-4");
+
+    $a = $k->consumer(%o);
+    Test::is(scalar(@r = $a->poll(2)), 0, "close() has said how far it came");
+    foreach my int $i (1 .. 6) { $p->send($t, "r" . $i, partition => 0); }
+    $p->flush();
+    my str $got = "";
+    Test::throws(func () { $a->run(func ($r) { if ($r->{"value"} eq "r3" && $got !~ /!/) { $got .= "!"; throw "no r3 today"; } $got .= $r->{"value"}; }); }, "^no r3 today");
+    $a->run(func ($r) { $got .= $r->{"value"}; if ($r->{"value"} eq "r5") { $a->stop(); } });
+    Test::is($got, "r1r2!r3r4r5", "run");
+    $a->close();
+    $a = $k->consumer(%o, auto_commit => 0, max_records => 1);
+    Test::is(values_of(take($a, 1)), "r6", "the next member goes on from there");
+    $a->close();
+    $a = $k->consumer(%o, auto_commit => 0);
+    Test::is(values_of(take($a, 1)), "r6", "not committed: again");
+    $a->commit({ $t => { 0 => 3 } });
+    Test::is($a->committed($t, 0), 3);
+    # silent for longer than the session: the group takes the partitions away
+    core::usleep(9000000);
+    Test::throws(func () { $a->commit(); }, "arranged anew; the records will come again");
+    Test::ok(scalar(@r = take($a, 1)) > 0, "and it joins again");
+    $a->close();
+    my $f = $k->consumer(group => $t . "f", partitions => { $t => [2] }, offset_reset => "earliest");
+    Test::is(scalar(@r = take($f, 15)), 15);
+    $f->close();
+    $f = $k->consumer(group => $t . "f", partitions => { $t => [2] }, offset_reset => "earliest");
+    Test::is($f->position($t, 2), 15, "progress of a group without sharing");
+    $p->close();
+    $k->delete_topic($t);
+    Test::throws(func () { my $x = $k->consumer(group => "strada-test-x", topics => [$t . "none"]); $x->poll(1); }, "UNKNOWN_TOPIC_OR_PARTITION");
+}
+
+func main() int {
+    my $b = core::getenv("KAFKA_TEST_BROKERS");
+    if (!defined($b) || $b eq "") { return Test::skip_all("KAFKA_TEST_BROKERS is not set"); }
+    my str $t = "strada-test-" . core::getpid();
+    my $k = Kafka::Lite->new(brokers => ["127.0.0.1:1", $b]);
+    try {
+        basics($k, $t);
+        much($k, $t . "-m");
+        groups($k, $t . "-g", $b);
+        if (defined(core::getenv("KAFKA_TEST_TLS"))) {
+            my hash %o = (brokers => core::getenv("KAFKA_TEST_TLS"), tls => { SSL_ca_file => core::getenv("KAFKA_TEST_CA") });
+            my hash %s = (mechanism => "PLAIN", user => core::getenv("KAFKA_TEST_USER"), password => core::getenv("KAFKA_TEST_PASSWORD"));
+            my $x = Kafka::Lite->new(%o, sasl => \%s);
+            Test::ok(scalar(grep { $_ eq $t; } $x->topics()), "TLS and PLAIN");
+            my $c = $x->consumer(partitions => { $t => [1] }, offset_reset => "earliest");
+            Test::is(scalar(my @r = take($c, 4)), 4);
+            $s{"password"} = "wrong";
+            Test::throws(func () { Kafka::Lite->new(%o, sasl => \%s)->topics(); }, "^Kafka::Lite: login as ");
+        }
+    } catch ($e) { Test::fail("stopped by: " . $e); }
+    try { $k->delete_topic($t); } catch ($e) { Test::fail("" . $e); }
+    $k->close();
+    return Test::done_testing();
+}
